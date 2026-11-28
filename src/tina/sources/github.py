@@ -409,16 +409,19 @@ def claimed_label_search(q: str, label: str) -> str:
 
     The same exact-token scan as `claimed_search`, for the same reason: only
     token equality tells the qualifier apart from a literal containing its
-    text. The label value may be bare or quoted.
+    text. The label value may be bare or quoted. Tokens are quote-aware, so a
+    label with spaces — `-label:"in progress"`, as `github_query` builds it —
+    is one token, and its positive is quoted for the same reason.
     """
     negated = {f"-label:{label.lower()}", f'-label:"{label.lower()}"'}
-    tokens = q.split()
+    positive = f'label:"{label}"' if any(char.isspace() for char in label) else f"label:{label}"
+    tokens = _QUERY_TOKEN.findall(q)
     if not any(token.lower() in negated for token in tokens):
         raise SourceError(
             f"github: the track query has no -label:{label} qualifier to invert: {q!r}",
             fix=f"Add `-label:{label}` to the track query so dispatch skips claimed issues.",
         )
-    return " ".join(f"label:{label}" if token.lower() in negated else token for token in tokens)
+    return " ".join(positive if token.lower() in negated else token for token in tokens)
 
 
 #: One search token: runs of non-space characters, where a double-quoted span
