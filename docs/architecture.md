@@ -418,7 +418,10 @@ predicate rather than existence is the point: it works for every exclusion
 mechanism, and under `claim = "none"` it is the only guard. Jira evaluates
 it as one search (`(query) AND key = <item>`, ORDER BY stripped); GitHub
 search has no number qualifier, so the adapter fetches the issue and
-re-checks the structured qualifiers in code.
+re-checks the structured qualifiers in code: state, `no:assignee`, `label:`,
+and `milestone:`. Qualifiers that cannot change after dispatch (`repo:`,
+`is:issue`, `author:`) pass; any other term raises, because an unchecked
+mutable condition must not pass as satisfied.
 
 Transient tracker failures are retried inside the adapters' request layer
 rather than surfaced, because the failure is intermittent and looks like an
