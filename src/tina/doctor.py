@@ -26,7 +26,7 @@ from tina import control, executors, harness, sources
 from tina.config import Config, ConfigError
 from tina.config import load as load_config
 from tina.errors import TinaError
-from tina.sources.base import Source
+from tina.sources.base import Source, count_label
 
 
 @dataclass(frozen=True)
@@ -151,7 +151,7 @@ def _track(config: Config, name: str, build_source: SourceBuilder) -> Iterator[C
         return
     yield Check(f"[{name}] {track.source} credentials", True, f"acting as {identity}")
     try:
-        matched = len(source.query(track.query))
+        matched = count_label(source.query(track.query))
     except TinaError as exc:
         yield Check(f"[{name}] query", False, str(exc))
         return
