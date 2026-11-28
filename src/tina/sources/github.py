@@ -22,7 +22,9 @@ from tina import credentials
 from tina.log import get_logger
 from tina.models import WorkItem
 from tina.sources.base import (
+    MAX_RESULTS,
     ClaimPrognosis,
+    Matches,
     RetryRule,
     SourceError,
     parse_payload,
@@ -57,6 +59,7 @@ class SearchParams(BaseModel):
 
     q: str
     per_page: int = 100
+    page: int = 1
 
 
 class User(BaseModel):
@@ -102,6 +105,7 @@ class Issue(BaseModel):
 
 
 class SearchResult(BaseModel):
+    total_count: int = 0
     items: list[Issue] = Field(default_factory=list)
 
 
@@ -168,12 +172,26 @@ class GitHubSource:
         return self.bot_login
 
     def query(self, q: str) -> list[WorkItem]:
+        """Page through the search while GitHub links a next page.
+
+        Search serves at most `MAX_RESULTS` for any query, so that is where
+        paging stops; a next link or a larger `total_count` still standing
+        then marks the result truncated.
+        """
+        items: list[WorkItem] = []
         params = SearchParams(q=q)
-        response = self._request("GET", SEARCH_PATH, params=params.model_dump())
-        result = parse_payload(SearchResult, response, "github", SEARCH_PATH)
-        for issue in result.items:
-            self._check_repository(issue)
-        return [self._to_item(issue) for issue in result.items]
+        while True:
+            response = self._request("GET", SEARCH_PATH, params=params.model_dump())
+            result = parse_payload(SearchResult, response, "github", SEARCH_PATH)
+            for issue in result.items:
+                self._check_repository(issue)
+            items.extend(self._to_item(issue) for issue in result.items)
+            more = "next" in response.links and bool(result.items)
+            if not more or len(items) >= MAX_RESULTS:
+                break
+            params.page += 1
+        truncated = more or len(items) > MAX_RESULTS or result.total_count > len(items)
+        return Matches(items[:MAX_RESULTS], truncated=truncated)
 
     def get(self, item_id: str) -> WorkItem:
         return self._to_item(self._issue(_number(item_id, self.repo)))
@@ -246,7 +264,7 @@ class GitHubSource:
 
         Which token gets inverted follows the claim policy — `no:assignee`
         under assign, the negated claim label under label. Routed through
-        `query`, so this is the same single `GET /search/issues` a dispatch
+        `query`, so this is the same paged `GET /search/issues` a dispatch
         makes. Under `claim = "none"` the bot never holds anything, so the
         answer is an empty list, without a search that would imply otherwise.
         """

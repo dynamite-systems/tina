@@ -10,7 +10,7 @@ import pytest
 
 from tina.credentials import CredentialError
 from tina.models import WorkItem
-from tina.sources.base import SourceError
+from tina.sources.base import SourceError, is_truncated
 from tina.sources.github import NO_ASSIGNEE, GitHubSource
 
 REPO = "acme/api"
@@ -65,6 +65,51 @@ def test_query_returns_normalized_items() -> None:
     assert [i.id for i in items] == ["acme/api#42", "acme/api#43"]
     assert str(items[0].url) == f"https://github.com/{REPO}/issues/42"
     assert items[0].description == "stack trace follows"
+
+
+def search_pages(total: int, per_page: int = 100):
+    """A search handler serving `total` issues a page at a time, as GitHub does:
+    `total_count`, and a `Link: rel="next"` header on every page but the last."""
+    pages: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params.get("page", "1"))
+        pages.append(page)
+        start = (page - 1) * per_page
+        numbers = range(start + 1, min(start + per_page, total) + 1)
+        headers = {}
+        if start + per_page < total:
+            headers["Link"] = f'<https://api.github.com/search/issues?page={page + 1}>; rel="next"'
+        return httpx.Response(
+            200,
+            headers=headers,
+            json={"total_count": total, "items": [issue(n) for n in numbers]},
+        )
+
+    return handler, pages
+
+
+def test_query_follows_the_next_page() -> None:
+    """101 matches are two pages; stopping after the first undercounts by one."""
+    handler, pages = search_pages(101)
+
+    items = source(handler).query("repo:acme/api is:open")
+
+    assert pages == [1, 2]
+    assert len(items) == 101
+    assert items[-1].id == "acme/api#101"
+    assert is_truncated(items) is False
+
+
+def test_query_stops_at_the_search_api_ceiling_and_says_so() -> None:
+    """GitHub search serves at most 1000 results; past that the count is a floor."""
+    handler, pages = search_pages(1500)
+
+    items = source(handler).query("repo:acme/api is:open")
+
+    assert pages == list(range(1, 11))
+    assert len(items) == 1000
+    assert is_truncated(items) is True
 
 
 def test_claim_succeeds_when_bot_is_sole_assignee(item: WorkItem) -> None:

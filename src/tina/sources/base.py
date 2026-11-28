@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -35,6 +35,35 @@ class ClaimPrognosis(BaseModel):
     holder: str = ""
 
 
+#: How many results a search pages through before it stops. GitHub's search
+#: API serves no more than 1000 results for any query, so neither adapter
+#: promises more.
+MAX_RESULTS = 1000
+
+
+class Matches(list[WorkItem]):
+    """The items a search returned, and whether it stopped short of them all.
+
+    Still a list, so every caller that iterates or slices is unchanged.
+    `truncated` means more items matched than were fetched — the length is a
+    floor, not a total, and a count shown to a person must say so.
+    """
+
+    def __init__(self, items: Iterable[WorkItem] = (), truncated: bool = False) -> None:
+        super().__init__(items)
+        self.truncated = truncated
+
+
+def is_truncated(items: list[WorkItem]) -> bool:
+    """Whether a search result stopped short. A plain list never did."""
+    return getattr(items, "truncated", False)
+
+
+def count_label(items: list[WorkItem]) -> str:
+    """`len(items)`, with a `+` when the search stopped short of the total."""
+    return f"{len(items)}+" if is_truncated(items) else str(len(items))
+
+
 @runtime_checkable
 class Source(Protocol):
     """A ticket tracker, seen through a query and a claim.
@@ -44,7 +73,12 @@ class Source(Protocol):
     """
 
     def query(self, q: str) -> list[WorkItem]:
-        """Run the configured query and return matching items."""
+        """Run the configured query and return matching items.
+
+        Follows the tracker's pagination up to `MAX_RESULTS`; past that the
+        adapter returns `Matches` with `truncated` set rather than presenting
+        the bound as an exact total.
+        """
         ...
 
     def get(self, item_id: str) -> WorkItem:
