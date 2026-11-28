@@ -64,6 +64,10 @@ def _exists(client: httpx.Client, url: str) -> bool:
         # A network error is a failed check, not an excuse to skip one.
         log.warning("artifact unreachable", extra={"url": url, "error": str(exc)})
         return False
+    except credentials.CredentialError as exc:
+        # So is a token helper that cannot mint: the run still owes its record.
+        log.warning("artifact credentials unavailable", extra={"url": url, "error": str(exc)})
+        return False
     ok = 200 <= response.status_code < 400
     if not ok:
         log.warning(

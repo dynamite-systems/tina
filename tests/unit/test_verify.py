@@ -246,3 +246,34 @@ def test_verification_re_mints_a_github_token_on_401(
 
     assert result.verified is True
     assert seen == ["Bearer ghs_stale", "Bearer ghs_fresh"]
+
+
+def test_a_failed_token_refresh_is_a_failed_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A helper that cannot mint a token fails verification; it does not escape
+    and cost the run its record (ADR-007)."""
+    script = tmp_path / "mint.py"
+    script.write_text("import sys\nsys.stderr.write('x' * 5000)\nsys.exit(3)\n")
+    monkeypatch.setenv("GITHUB_TOKEN_COMMAND", f"{__import__('sys').executable} {script}")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_stale")
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("Authorization", ""))
+        return httpx.Response(401)
+
+    with caplog.at_level("WARNING", logger="tina.verify"):
+        result = verify.verify(
+            report(OutcomeStatus.RESOLVED, "https://github.com/acme/api/pull/7"), client(handler)
+        )
+
+    assert result.verified is False
+    assert result.outcome is OutcomeStatus.RESOLVED
+    assert result.effective_status is OutcomeStatus.NEEDS_HUMAN
+    assert seen == ["Bearer ghs_stale"], "no retry without a fresh token"
+    (warning,) = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert warning.getMessage() == "artifact credentials unavailable"
+    error = warning.__dict__["error"]
+    assert "GITHUB_TOKEN_COMMAND" in error
+    assert len(error) < 1000, "the helper's stderr is truncated"

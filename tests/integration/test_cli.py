@@ -26,6 +26,9 @@ from tina.sources.base import ClaimPrognosis
 GOOD_ARTIFACT = "https://example.test/pr/1"
 MISSING_ARTIFACT = "https://example.test/pr/999"
 
+# The verifier before `offline_verify` swaps it, for tests that bring a client.
+real_verify = verify.verify
+
 runner = CliRunner()
 
 CONFIG = """
@@ -1148,6 +1151,44 @@ def test_run_injected_verifier_preserves_record_and_write_back(
     else:
         assert record.effective_status == OutcomeStatus.RESOLVED
         assert source.annotations == source.blocked == []
+
+
+def test_run_records_and_writes_back_when_verification_cannot_refresh_a_token(
+    annotating: Path, records: io.StringIO, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A token helper failing during the existence check is a failed check: the
+    record is emitted and the failure lifecycle runs (ADR-007)."""
+    mint = tmp_path / "mint.py"
+    mint.write_text("import sys\nsys.exit(1)\n")
+    monkeypatch.setenv("GITHUB_TOKEN_COMMAND", f"{sys.executable} {mint}")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_stale")
+    outcome_written(
+        annotating,
+        {
+            "outcome": "resolved",
+            "details": "opened a PR",
+            "artifacts": [{"kind": "github:pr", "url": "https://github.com/acme/api/pull/7"}],
+        },
+    )
+    unauthorized = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(401)))
+    source = FakeSource(items("VUL-1"))
+
+    record = cli.run_item(
+        config.load(annotating),
+        "vul",
+        "VUL-1",
+        source=source,
+        executor=FakeExecutor(),
+        verifier=lambda report: real_verify(report, unauthorized),
+    )
+
+    assert record is not None
+    assert last_record(records.getvalue())["message"] == "run complete"
+    assert record.report.outcome is OutcomeStatus.RESOLVED
+    assert record.report.verified is False
+    assert record.effective_status is OutcomeStatus.NEEDS_HUMAN
+    assert source.blocked == ["VUL-1"]
+    assert len(source.annotations) == 1
 
 
 def test_run_flips_the_status_when_an_artifact_is_missing(
