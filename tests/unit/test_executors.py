@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from google.api_core import exceptions as api_exceptions
+from google.auth import exceptions as auth_exceptions
 
 from tina import executors
 from tina.config import CloudRunOptions, Config, ConfigError, load
@@ -220,12 +222,6 @@ def test_cloudrun_run_url_is_none_outside_a_job() -> None:
 # --- run_job retry: the Admin API sheds load with 503 UNAVAILABLE -------------
 
 
-class Unavailable(Exception):
-    """The shape of google.api_core.exceptions.ServiceUnavailable that matters."""
-
-    code = 503
-
-
 class SheddingJobsClient(FakeJobsClient):
     def __init__(self, failures: int) -> None:
         super().__init__()
@@ -234,7 +230,7 @@ class SheddingJobsClient(FakeJobsClient):
     def run_job(self, request: Any) -> None:
         super().run_job(request)
         if len(self.requests) <= self.failures:
-            raise Unavailable("503 UNAVAILABLE")
+            raise api_exceptions.ServiceUnavailable("UNAVAILABLE")
 
 
 def shedding_executor(failures: int) -> tuple[CloudRunExecutor, list[float]]:
@@ -259,21 +255,20 @@ def test_run_job_is_retried_while_the_api_sheds_load() -> None:
 def test_a_persistently_unavailable_api_raises_after_the_ladder() -> None:
     executor, waits = shedding_executor(failures=10)
 
-    with pytest.raises(Unavailable):
+    with pytest.raises(ExecutorError) as raised:
         executor.enqueue("vul", "VUL-1")
 
     assert waits == [2.0, 8.0, 20.0]
     assert len(executor.client.requests) == 4
+    assert "projects/p/locations/r/jobs/j" in str(raised.value)
+    assert "503" in raised.value.cause
 
 
 def test_other_run_job_errors_are_never_retried() -> None:
-    class Denied(Exception):
-        code = 403
-
     class DenyingJobsClient(FakeJobsClient):
         def run_job(self, request: Any) -> None:
             super().run_job(request)
-            raise Denied("permission denied")
+            raise api_exceptions.PermissionDenied("Permission 'run.jobs.runWithOverrides' denied")
 
     waits: list[float] = []
     executor = CloudRunExecutor(
@@ -282,10 +277,78 @@ def test_other_run_job_errors_are_never_retried() -> None:
         sleep=waits.append,
     )
 
-    with pytest.raises(Denied):
+    with pytest.raises(ExecutorError) as raised:
         executor.enqueue("vul", "VUL-1")
 
     assert waits == []
+    assert len(executor.client.requests) == 1
+    assert "run job" in str(raised.value)
+    assert "projects/p/locations/r/jobs/j" in str(raised.value)
+    assert "run.jobs.runWithOverrides" in raised.value.cause
+
+
+def test_a_missing_job_names_the_job_it_looked_for() -> None:
+    class MissingJobsClient(FakeJobsClient):
+        def run_job(self, request: Any) -> None:
+            super().run_job(request)
+            raise api_exceptions.NotFound("Resource 'j' of kind 'JOB' was not found")
+
+    executor = CloudRunExecutor(
+        CloudRunOptions(project="p", region="r", job="j"), client=MissingJobsClient()
+    )
+
+    with pytest.raises(ExecutorError) as raised:
+        executor.enqueue("vul", "VUL-1")
+
+    assert "projects/p/locations/r/jobs/j" in str(raised.value)
+    assert "404" in raised.value.cause
+    assert raised.value.fix
+
+
+def test_missing_credentials_surface_as_an_executor_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_credentials() -> Any:
+        raise auth_exceptions.DefaultCredentialsError("Your default credentials were not found.")
+
+    monkeypatch.setattr("tina.executors.cloudrun._jobs_client", no_credentials)
+    executor = CloudRunExecutor(CloudRunOptions(project="p", region="r", job="j"))
+
+    with pytest.raises(ExecutorError) as raised:
+        executor.enqueue("vul", "VUL-1")
+
+    assert "default credentials" in raised.value.cause
+
+
+def test_a_failed_execution_listing_surfaces_as_an_executor_error() -> None:
+    class DenyingExecutionsClient:
+        def list_executions(self, parent: str) -> Iterator[Any]:
+            raise api_exceptions.PermissionDenied("Permission 'run.executions.list' denied")
+
+    executor = CloudRunExecutor(
+        CloudRunOptions(project="p", region="r", job="j"),
+        executions_client=DenyingExecutionsClient(),
+    )
+
+    with pytest.raises(ExecutorError) as raised:
+        executor.running("vul")
+
+    assert "list executions" in str(raised.value)
+    assert "projects/p/locations/r/jobs/j" in str(raised.value)
+    assert "run.executions.list" in raised.value.cause
+
+
+def test_a_programming_error_is_not_disguised_as_an_api_failure() -> None:
+    class BrokenJobsClient(FakeJobsClient):
+        def run_job(self, request: Any) -> None:
+            raise TypeError("unexpected keyword")
+
+    executor = CloudRunExecutor(
+        CloudRunOptions(project="p", region="r", job="j"), client=BrokenJobsClient()
+    )
+
+    with pytest.raises(TypeError):
+        executor.enqueue("vul", "VUL-1")
 
 
 # --- running: the workers still in flight, read back from the executor --------
