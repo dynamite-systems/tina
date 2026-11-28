@@ -2518,6 +2518,31 @@ def test_status_with_nothing_matching_reports_zeroes(
     assert "  in flight: 0" in plain(result.stderr)
 
 
+def test_status_refuses_the_in_flight_count_of_a_claim_transition_track(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A claimed issue has left the queued status; a count that misses it is not reported."""
+    project.write_text(project.read_text() + 'claim_transition = "Start Progress"\n')
+    searched: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        searched.append(json.loads(request.content)["jql"])
+        return httpx.Response(200, json={"issues": [{"key": "VUL-1", "fields": {}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    real_build = sources.build
+    monkeypatch.setattr(sources, "build", lambda track, _client=None: real_build(track, client))
+    monkeypatch.setenv("JIRA_BASE_URL", "https://acme.atlassian.net")
+    monkeypatch.setenv("JIRA_BOT_ACCOUNT_ID", "bot-account-id")
+
+    result = runner.invoke(cli.app, ["status", "--track", "vul", "--config", str(project)])
+
+    assert result.exit_code == 1
+    assert "claim_transition 'Start Progress'" in last_record(result.stdout)["message"]
+    assert searched == ["project = VUL"], "only the queue was searched"
+    assert "in flight:" not in plain(result.stderr)
+
+
 def test_status_reports_an_unknown_track_on_both_streams(project: Path) -> None:
     result = runner.invoke(cli.app, ["status", "--track", "nope", "--config", str(project)])
 
