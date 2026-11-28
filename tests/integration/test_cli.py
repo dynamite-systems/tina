@@ -2578,6 +2578,110 @@ def test_a_broken_governor_degrades_to_the_ceiling(project: Path, records: io.St
     assert governor.recorded, "record still runs; the governor gets to see the cycle"
 
 
+@pytest.mark.parametrize(("governed", "launched"), [(0, 0), (1, 1), (None, 1)])
+def test_a_governor_gates_a_sweep_and_learns_what_happened(
+    sweep_project: Path, no_source: None, governed: int | None, launched: int
+) -> None:
+    """A sweep is a cycle like any other: asked before, told after (ADR-017)."""
+    executor = FakeExecutor()
+    governor = FakeGovernor(cap=governed)
+
+    cli.dispatch_track(config.load(sweep_project), "reap", executor=executor, governor=governor)
+
+    assert governor.asked == [("reap", 1, 0)]
+    assert executor.enqueued == [("reap", None)] * launched
+    assert governor.recorded == [
+        {
+            "track": "reap",
+            "ceiling": 1,
+            "cap": 1 if governed is None else governed,
+            "in_flight": 0,
+            "budget": launched,
+            "matched": 0,
+            "launched": launched,
+        }
+    ]
+
+
+def test_a_governor_holding_a_sweep_is_named_in_the_record(
+    sweep_project: Path, no_source: None, records: io.StringIO
+) -> None:
+    executor = FakeExecutor()
+
+    cli.dispatch_track(
+        config.load(sweep_project), "reap", executor=executor, governor=FakeGovernor(cap=0)
+    )
+
+    record = next(json.loads(r) for r in records.getvalue().splitlines() if '"dispatching"' in r)
+    assert record["workers"] == 0
+    assert record["limit_origin"] == "governor"
+
+
+def test_a_governor_sees_a_sweep_already_in_flight(
+    sweep_project: Path, no_source: None, records: io.StringIO
+) -> None:
+    executor = FakeExecutor(in_flight=[cli.SWEEP_ITEM])
+    governor = FakeGovernor(cap=1)
+
+    cli.dispatch_track(config.load(sweep_project), "reap", executor=executor, governor=governor)
+
+    assert governor.asked == [("reap", 1, 1)]
+    assert executor.enqueued == []
+    assert governor.recorded[0] == {
+        "track": "reap",
+        "ceiling": 1,
+        "cap": 1,
+        "in_flight": 1,
+        "budget": 0,
+        "matched": 0,
+        "launched": 0,
+    }
+    record = next(json.loads(r) for r in records.getvalue().splitlines() if '"dispatching"' in r)
+    assert record["limit_origin"] == "in_flight"
+
+
+def test_a_governor_cannot_lift_the_limit_exemption_or_the_one_worker_sweep(
+    sweep_project: Path, no_source: None
+) -> None:
+    executor = FakeExecutor()
+    governor = FakeGovernor(cap=50)
+
+    cli.dispatch_track(
+        config.load(sweep_project), "reap", limit=5, executor=executor, governor=governor
+    )
+
+    assert governor.asked == [("reap", 1, 0)], "--limit does not reach a sweep's ceiling"
+    assert executor.enqueued == [("reap", None)]
+    assert governor.recorded[0]["cap"] == 1
+
+
+def test_a_governor_sees_a_sweep_held_by_the_control_file(
+    sweep_project: Path, no_source: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TINA_CONTROL_INLINE", "max_concurrency = 0")
+    executor = FakeExecutor()
+    governor = FakeGovernor(cap=1)
+
+    cli.dispatch_track(config.load(sweep_project), "reap", executor=executor, governor=governor)
+
+    assert governor.asked == [("reap", 0, 0)]
+    assert executor.enqueued == []
+    assert governor.recorded[0]["launched"] == 0
+
+
+def test_a_broken_governor_degrades_a_sweep_to_the_static_policy(
+    sweep_project: Path, no_source: None, records: io.StringIO
+) -> None:
+    executor = FakeExecutor()
+    governor = FakeGovernor(cap=0, fail=True)
+
+    cli.dispatch_track(config.load(sweep_project), "reap", executor=executor, governor=governor)
+
+    assert executor.enqueued == [("reap", None)]
+    assert "governor failed" in records.getvalue()
+    assert governor.recorded[0]["launched"] == 1
+
+
 # --- introspection and admission commands -----------------------------------
 
 
