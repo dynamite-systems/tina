@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 import pytest
+from google.api_core import exceptions as api_exceptions
 from typer.testing import CliRunner
 
 import tina
@@ -568,6 +569,69 @@ def test_a_cloudrun_dry_run_says_it_assumed_zero_in_flight(
 
     assert result.exit_code == 0
     assert "Would assume 0 workers in flight" in plain(result.stderr)
+
+
+class FailingJobsClient:
+    """A Cloud Run jobs client whose every `run_job` raises the SDK's own error."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.calls = 0
+
+    def run_job(self, request: Any) -> None:
+        self.calls += 1
+        raise self.error
+
+
+class NoExecutionsClient:
+    def list_executions(self, parent: str) -> Iterator[Any]:
+        return iter([])
+
+
+@pytest.mark.parametrize(
+    ("error", "calls", "cause"),
+    [
+        (
+            api_exceptions.PermissionDenied("Permission 'run.jobs.runWithOverrides' denied"),
+            1,
+            "run.jobs.runWithOverrides",
+        ),
+        (api_exceptions.NotFound("Resource 'j' of kind 'JOB' was not found"), 1, "404"),
+        (api_exceptions.ServiceUnavailable("UNAVAILABLE"), 4, "503"),
+    ],
+    ids=["permission-denied", "missing-job", "unavailable-after-retries"],
+)
+def test_a_cloud_run_api_failure_is_reported_at_the_error_boundary(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    calls: int,
+    cause: str,
+) -> None:
+    """An SDK exception from enqueue exits 1 with the JSON record and the stderr block."""
+    wire(monkeypatch, FakeSource(items("VUL-1")))
+    client = FailingJobsClient(error)
+    executor = executors.CloudRunExecutor(
+        config.CloudRunOptions(project="p", region="r", job="j"),
+        client=client,
+        sleep=lambda seconds: None,
+        executions_client=NoExecutionsClient(),
+    )
+    monkeypatch.setattr(executors, "build", lambda cfg: executor)
+
+    result = runner.invoke(cli.app, ["dispatch", "--track", "vul", "--config", str(project)])
+
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert client.calls == calls
+    record = last_record(result.stdout)
+    assert record["level"] == "error"
+    assert record["command"] == "dispatch"
+    assert "projects/p/locations/r/jobs/j" in record["message"]
+    stderr = plain(result.stderr)
+    assert "✗ " in stderr
+    assert "projects/p/locations/r/jobs/j" in stderr
+    assert cause in stderr
 
 
 def test_a_local_dry_run_keeps_quiet_about_in_flight(

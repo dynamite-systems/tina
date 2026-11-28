@@ -8,7 +8,8 @@ from __future__ import annotations
 import itertools
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -96,19 +97,20 @@ class CloudRunExecutor:
 
     def _run_job(self, request: Any, job: str) -> None:
         """Create the execution, retrying while the Admin API sheds load."""
-        for wait in RUN_JOB_WAITS:
-            try:
-                self.client.run_job(request=request)
-                return
-            except Exception as exc:
-                if not _is_unavailable(exc):
-                    raise
-                log.warning(
-                    "cloud run unavailable; retrying",
-                    extra={"job": job, "wait_seconds": wait},
-                )
-                self._sleep(wait)
-        self.client.run_job(request=request)
+        with _api_errors("run job", job, self.options.project):
+            for wait in RUN_JOB_WAITS:
+                try:
+                    self.client.run_job(request=request)
+                    return
+                except Exception as exc:
+                    if not _is_unavailable(exc):
+                        raise
+                    log.warning(
+                        "cloud run unavailable; retrying",
+                        extra={"job": job, "wait_seconds": wait},
+                    )
+                    self._sleep(wait)
+            self.client.run_job(request=request)
 
     def running(self, track: str) -> list[str]:
         """Item ids read back from the args `enqueue` set on live executions.
@@ -119,14 +121,17 @@ class CloudRunExecutor:
         someone else's business, and an item-less one is the sweep marker.
         """
         in_flight: list[str] = []
-        executions = self.executions_client.list_executions(parent=self.options.job_path(track))
-        for execution in itertools.islice(executions, RUNNING_HORIZON):
-            if execution.completion_time:
-                continue
-            args = _execution_args(execution)
-            if _flag_value(args, "--track") != track:
-                continue
-            in_flight.append(_flag_value(args, "--item") or SWEEP_ITEM)
+        job = self.options.job_path(track)
+        # The pager fetches further pages lazily, so the loop is inside too.
+        with _api_errors("list executions", job, self.options.project):
+            executions = self.executions_client.list_executions(parent=job)
+            for execution in itertools.islice(executions, RUNNING_HORIZON):
+                if execution.completion_time:
+                    continue
+                args = _execution_args(execution)
+                if _flag_value(args, "--track") != track:
+                    continue
+                in_flight.append(_flag_value(args, "--item") or SWEEP_ITEM)
         return in_flight
 
     def run_url(self) -> str | None:
@@ -164,6 +169,57 @@ def _is_unavailable(exc: Exception) -> bool:
     """503 UNAVAILABLE, matched on the google exception's own status attribute
     so the check needs nothing imported from the optional extra."""
     return getattr(exc, "code", None) == 503
+
+
+@contextmanager
+def _api_errors(operation: str, job: str, project: str) -> Iterator[None]:
+    """Re-raise the SDK's API and credential failures as `ExecutorError`.
+
+    Only the google exception hierarchies are caught, so a bug in Tina still
+    surfaces as itself. Retries happen inside, so this sees only the error
+    that stands once they are spent.
+    """
+    api_error, auth_error = _google_errors()
+    try:
+        yield
+    except auth_error as exc:
+        raise ExecutorError(
+            f"cloud run could not {operation} for {job}: no usable credentials",
+            cause=str(exc),
+            fix="Provide Application Default Credentials to the dispatcher.",
+        ) from exc
+    except api_error as exc:
+        raise ExecutorError(
+            f"cloud run could not {operation} for {job}",
+            cause=str(exc),
+            fix=_fix_for(exc, project),
+        ) from exc
+
+
+def _google_errors() -> tuple[type[Exception], type[Exception]]:
+    """The API and authentication exception bases from the optional extra."""
+    try:
+        # only present with the `cloudrun` extra
+        from google.api_core.exceptions import GoogleAPIError
+        from google.auth.exceptions import GoogleAuthError
+    except ImportError as exc:  # pragma: no cover - exercised only without the extra
+        raise ExecutorError(
+            "the cloudrun executor needs google-cloud-run", fix=INSTALL_HINT
+        ) from exc
+    return GoogleAPIError, GoogleAuthError
+
+
+def _fix_for(exc: Exception, project: str) -> str:
+    """The one action that usually resolves this API failure, or nothing."""
+    code = getattr(exc, "code", None)
+    if code in (401, 403):
+        return (
+            "Grant the dispatcher's service account permission to run and list "
+            f"Cloud Run jobs in project {project!r} (for example roles/run.developer)."
+        )
+    if code == 404:
+        return "Check project, region and job in [executors.cloudrun], and that the job exists."
+    return ""
 
 
 def _run_v2() -> Any:
