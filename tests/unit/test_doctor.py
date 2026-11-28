@@ -7,7 +7,7 @@ import pytest
 
 from tina import doctor
 from tina.models import WorkItem
-from tina.sources.base import ClaimPrognosis, SourceError
+from tina.sources.base import ClaimPrognosis, Matches, SourceError
 
 CONFIG = """
 harness = "fake"
@@ -54,10 +54,13 @@ pathlib.Path(sys.argv[2], "outcome.json").write_text(report)
 
 
 class FakeSource:
-    def __init__(self, identity: str = "bot", matched: int = 2, refuse: bool = False) -> None:
+    def __init__(
+        self, identity: str = "bot", matched: int = 2, refuse: bool = False, truncated: bool = False
+    ) -> None:
         self.identity = identity
         self.matched = matched
         self.refuse = refuse
+        self.truncated = truncated
 
     def login(self) -> str:
         if self.refuse:
@@ -65,7 +68,8 @@ class FakeSource:
         return self.identity
 
     def query(self, q: str) -> list[WorkItem]:
-        return [WorkItem(id=f"VUL-{i}", source="jira") for i in range(self.matched)]
+        found = [WorkItem(id=f"VUL-{i}", source="jira") for i in range(self.matched)]
+        return Matches(found, truncated=self.truncated)
 
     # The rest of the Source protocol, never reached by doctor's read-only probes.
     def get(self, item_id: str) -> WorkItem:
@@ -123,6 +127,15 @@ def test_a_healthy_deployment_passes_every_probe(tmp_path: Path) -> None:
     assert checks["[vul] query"].detail == "2 item(s) match now"
     assert "[audit] skill" in checks
     assert "[audit] query" not in checks, "a sweep has no source to probe"
+
+
+def test_a_truncated_query_count_is_reported_as_a_floor(tmp_path: Path) -> None:
+    """The adapter stopped paging at its ceiling; the count is "at least", not exact."""
+    source = FakeSource(matched=3, truncated=True)
+
+    checks = by_name(diagnose(project(tmp_path), build_source=lambda track: source))
+
+    assert checks["[vul] query"].detail == "3+ item(s) match now"
 
 
 def test_a_missing_harness_binary_fails_that_probe_only(tmp_path: Path) -> None:

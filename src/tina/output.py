@@ -57,7 +57,7 @@ def dry_run_footer(summary: str = "", action: str = "enqueue") -> None:
     typer.echo(typer.style(f"Run without --dry-run to {action}.", fg=DIM), err=True)
 
 
-def counts(heading: str, tallies: dict[str, int]) -> None:
+def counts(heading: str, tallies: dict[str, int | str]) -> None:
     """A heading and its tallies, for `tina status`.
 
     The labels are printed as given and are not padded: `status` passes two that

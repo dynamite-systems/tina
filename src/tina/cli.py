@@ -40,7 +40,7 @@ from tina.execution import Capture, Runner, Verifier
 from tina.executors.base import Executor
 from tina.governor import Governor
 from tina.models import SWEEP_ITEM, OutcomeReport, OutcomeStatus, RunRecord, WorkItem
-from tina.sources.base import Source
+from tina.sources.base import Source, count_label, is_truncated
 
 #: Where the config is when no `--config` is given: `TINA_CONFIG`, else
 #: `tina.toml` in the working directory. One image, mounted anywhere.
@@ -626,14 +626,22 @@ def status_track(config: Config, track_name: str, source: Source | None = None) 
         )
     source = source or sources.build(track)
 
-    unclaimed = len(source.query(track.query))
-    in_flight = len(source.claimed(track.query))
+    unclaimed = source.query(track.query)
+    in_flight = source.claimed(track.query)
 
     logger.info(
         "status",
-        extra={"track": track.name, "matched": unclaimed, "in_flight": in_flight},
+        extra={
+            "track": track.name,
+            "matched": len(unclaimed),
+            "in_flight": len(in_flight),
+            "truncated": is_truncated(unclaimed) or is_truncated(in_flight),
+        },
     )
-    output.counts(f"Track {track.name}", {"unclaimed": unclaimed, "in flight": in_flight})
+    output.counts(
+        f"Track {track.name}",
+        {"unclaimed": count_label(unclaimed), "in flight": count_label(in_flight)},
+    )
 
 
 def run_item(

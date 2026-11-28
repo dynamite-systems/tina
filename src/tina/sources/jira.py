@@ -19,7 +19,9 @@ from tina.log import get_logger
 from tina.models import WorkItem
 from tina.query import ORDER_BY
 from tina.sources.base import (
+    MAX_RESULTS,
     ClaimPrognosis,
+    Matches,
     RetryRule,
     SourceError,
     parse_payload,
@@ -56,6 +58,7 @@ class SearchRequest(BaseModel):
     jql: str
     max_results: int = Field(default=100, serialization_alias="maxResults")
     fields: list[str] = Field(default=FIELDS)
+    next_page_token: str | None = Field(default=None, serialization_alias="nextPageToken")
 
 
 class User(BaseModel):
@@ -98,6 +101,10 @@ class Issue(BaseModel):
 
 class SearchResult(BaseModel):
     issues: list[Issue] = Field(default_factory=list)
+    #: Absent on a response that does not page; only an explicit `false`
+    #: together with a token means there is more.
+    is_last: bool = Field(default=True, alias="isLast")
+    next_page_token: str | None = Field(default=None, alias="nextPageToken")
 
 
 class Transition(BaseModel):
@@ -174,10 +181,24 @@ class JiraSource:
         return self.bot_account_id
 
     def query(self, q: str) -> list[WorkItem]:
+        """Page through the search by `nextPageToken` until `isLast`.
+
+        Bounded at `MAX_RESULTS`, the same ceiling as GitHub; a page still
+        pending then marks the result truncated.
+        """
+        items: list[WorkItem] = []
         request = SearchRequest(jql=q)
-        response = self._request("POST", SEARCH_PATH, json=request.model_dump(by_alias=True))
-        result = parse_payload(SearchResult, response, "jira", SEARCH_PATH)
-        return [self._to_item(issue) for issue in result.issues]
+        while True:
+            body = request.model_dump(by_alias=True, exclude_none=True)
+            response = self._request("POST", SEARCH_PATH, json=body)
+            result = parse_payload(SearchResult, response, "jira", SEARCH_PATH)
+            items.extend(self._to_item(issue) for issue in result.issues)
+            more = not result.is_last and bool(result.next_page_token)
+            if not more or len(items) >= MAX_RESULTS:
+                break
+            request.next_page_token = result.next_page_token
+        truncated = more or len(items) > MAX_RESULTS
+        return Matches(items[:MAX_RESULTS], truncated=truncated)
 
     def get(self, item_id: str) -> WorkItem:
         return self._to_item(self._issue(item_id))
