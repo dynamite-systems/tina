@@ -447,7 +447,10 @@ already holds re-claims rather than deadlocking. `claim = "label"` applies
 must exclude the label, and `claimed()`/`status` invert that negated label
 token rather than the assignee clause. `claim = "none"` skips claiming
 entirely — dedupe is the query's job. On Jira, `claim_transition` names a
-status transition applied after a successful claim.
+status transition applied after a successful claim. A claimed item then leaves
+the status the query reads, and the transition names a move rather than a
+destination status, so `claimed()`/`status` refuse the in-flight count on such
+a track instead of reporting one that misses every held item.
 
 A ticket carrying the track's `handoff_label` is claimed by consuming it: one
 write removes the label and, under `claim = "label"`, adds `claim_label`, and a

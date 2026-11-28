@@ -331,9 +331,23 @@ class JiraSource:
         a dispatch makes. Under `claim = "none"` the bot never holds anything,
         so the answer is an empty list, without a search that would imply
         otherwise.
+
+        A track with a `claim_transition` is refused: a confirmed claim moves
+        the issue out of the status the query reads, so the inverted query
+        finds only issues reopened upstream — which the queue already offers
+        back — and none of the held ones. The transition names a move, not a
+        destination status, so there is no query to swap in.
         """
         if self.claim_policy == "none":
             return []
+        if self.claim_transition:
+            raise SourceError(
+                "jira: cannot count in-flight issues on a track with claim_transition"
+                f" {self.claim_transition!r}: a claimed issue leaves the status the track"
+                " query reads",
+                fix="Count held issues in Jira directly, or drop claim_transition from the"
+                " track to count them here.",
+            )
         if self.claim_policy == "label":
             inverted = claimed_label_jql(q, str(self.claim_label))
         else:
