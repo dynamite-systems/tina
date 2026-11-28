@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from tina import harness
-from tina.config import ArgvTemplate, HarnessConfig, HarnessRetry
+from tina.config import ArgvTemplate, HarnessConfig, HarnessRetry, load
 from tina.models import OutcomeStatus
 
 
@@ -402,6 +402,26 @@ def test_relayed_output_lands_on_stderr(tmp_path: Path, capfd: pytest.CaptureFix
     out, err = capfd.readouterr()
     assert "agent says hello" in err
     assert "agent says hello" not in out, "stdout is Tina's JSON records"
+
+
+def test_a_loaded_zero_wait_reaches_the_real_sleep(tmp_path: Path) -> None:
+    """A ladder loaded from TOML retries through time.sleep; zero is a valid
+    wait, and a wait sleep rejects never gets this far (see test_config)."""
+    fake = script(tmp_path, "print('RESOURCE_EXHAUSTED'); raise SystemExit(3)")
+    command = json.dumps([sys.executable, str(fake), "{prompt_file}", "{outcome_dir}"])
+    path = tmp_path / "tina.toml"
+    path.write_text(
+        'harness = "fake"\n\n'
+        "[harnesses.fake]\n"
+        f"command = {command}\n"
+        'retry = [{ markers = ["RESOURCE_EXHAUSTED"], waits = [0, 0.01] }]\n\n'
+        '[vul]\nsource = "jira"\nquery = "project = VUL"\n'
+    )
+
+    result = harness.run(load(path).harness_config(), "go", tmp_path / "run")
+
+    assert result.exit_code == 3
+    assert result.report.outcome is OutcomeStatus.FAILED
 
 
 # --- capture scrubs ------------------------------------------------------------
