@@ -54,6 +54,45 @@ def test_local_executor_reports_a_failure_to_start(monkeypatch: pytest.MonkeyPat
         LocalExecutor(config_path=Path("tina.toml")).enqueue("vul", "VUL-1")
 
 
+@pytest.mark.parametrize(
+    ("returncode", "reason"),
+    [(1, "exited with code 1"), (17, "exited with code 17"), (-15, "was killed by signal SIGTERM")],
+)
+def test_local_executor_raises_when_the_worker_fails(
+    monkeypatch: pytest.MonkeyPatch, returncode: int, reason: str
+) -> None:
+    """A nonzero exit is Tina or the worker failing, never an agent outcome."""
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(command, returncode)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(ExecutorError, match=f"VUL-1 {reason}"):
+        LocalExecutor(config_path=Path("tina.toml")).enqueue("vul", "VUL-1")
+
+
+@pytest.mark.parametrize(
+    ("script", "reason"),
+    [
+        ("raise SystemExit(17)", "exited with code 17"),
+        ("import os, signal; os.kill(os.getpid(), signal.SIGTERM)", "was killed by signal SIGTERM"),
+    ],
+)
+def test_local_executor_raises_for_a_real_failed_subprocess(
+    monkeypatch: pytest.MonkeyPatch, script: str, reason: str
+) -> None:
+    real_run = subprocess.run
+
+    def run_script(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        return real_run([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_script)
+
+    with pytest.raises(ExecutorError, match=f"sweep worker for track vul {reason}"):
+        LocalExecutor(config_path=Path("tina.toml")).enqueue("vul")
+
+
 def test_cloudrun_requires_its_options_table(tmp_path: Path) -> None:
     config = Config(path=tmp_path / "tina.toml", harness="pi", executor="cloudrun")
 
