@@ -1060,8 +1060,16 @@ def test_run_injected_hook_exceptions_propagate_and_clean_workspace(
     order = ["runner", "capture", "verifier"]
     assert events == order[: order.index(failure) + 1]
     assert not workdirs[0].exists()
-    assert source.annotations == source.blocked == []
-    assert not any(line["message"] == "run complete" for line in json_lines(records.getvalue()))
+    lines = json_lines(records.getvalue())
+    assert not any(line["message"] == "run complete" for line in lines)
+    if item is None:
+        assert source.annotations == source.blocked == []
+    else:
+        # A claimed item is recorded and written back per on_failure, not left stranded.
+        (logged,) = [line for line in lines if line["message"] == "run error"]
+        assert logged["stage"] == ("verify" if failure == "verifier" else "agent")
+        assert [key for key, _ in source.annotations] == ["VUL-1"]
+        assert source.blocked == ["VUL-1"]
 
 
 @pytest.mark.parametrize("early", ["dry", "ineligible", "claim", "disabled", "missing-item"])
@@ -1217,6 +1225,103 @@ def test_a_lost_claim_exits_no_action_needed(project: Path, records: io.StringIO
     assert record.effective_status is OutcomeStatus.NO_ACTION_NEEDED
     assert record.exit_code is None, "the harness never ran"
     assert last_record(records.getvalue())["effective_status"] == OutcomeStatus.NO_ACTION_NEEDED
+
+
+# --- post-claim failures: recorded, written back per policy, still nonzero ---
+
+# The real verifier, bound before the autouse fixture swaps it for an offline one.
+REAL_VERIFY = verify.verify
+
+
+def test_a_missing_skill_fails_before_the_claim(
+    project: Path, wired: tuple[FakeSource, FakeExecutor]
+) -> None:
+    """A preflightable failure must not leave the item claimed and invisible."""
+    source, _ = wired
+    (project.parent / "tracks" / "remediate" / "SKILL.md").unlink()
+
+    result = runner.invoke(cli.app, [*RUN_ARGV, "--config", str(project)])
+
+    assert result.exit_code == 1
+    assert "track skill not found" in result.stdout
+    assert source.claims == []
+
+
+@pytest.mark.parametrize("policy", ["leave", "annotate"])
+def test_an_undecodable_outcome_after_the_claim_is_recorded_and_exits_nonzero(
+    project: Path, wired: tuple[FakeSource, FakeExecutor], policy: str
+) -> None:
+    source, executor = wired
+    executor.url = "https://logs.example/run/1"
+    project.write_text(project.read_text() + f'\non_failure = "{policy}"\n')
+    (project.parent / "agent.py").write_text(
+        "import pathlib, sys\n"
+        "pathlib.Path(sys.argv[2], 'outcome.json').write_bytes(b'\\xff\\xfe')\n"
+    )
+
+    result = runner.invoke(cli.app, [*RUN_ARGV, "--config", str(project)])
+
+    assert result.exit_code == 1, "a Tina failure is not an agent outcome"
+    assert isinstance(result.exception, UnicodeDecodeError)
+    lines = json_lines(result.stdout)
+    assert not any(line["message"] == "run complete" for line in lines)
+    (error,) = [line for line in lines if line["message"] == "run error"]
+    assert error["track"] == "vul" and error["item"] == "VUL-1"
+    assert error["stage"] == "agent"
+    assert error["report"] is None
+    assert error["run_url"] == executor.url
+    assert "UnicodeDecodeError" in error["error"]
+    assert source.claims == ["VUL-1"]
+    if policy == "annotate":
+        (key, comment), *rest = source.annotations
+        assert rest == [] and key == "VUL-1"
+        assert executor.url in comment and "blocking" in comment
+        assert source.blocked == ["VUL-1"]
+    else:
+        assert source.annotations == source.blocked == []
+
+
+def test_a_failing_token_helper_during_verification_keeps_the_agent_report(
+    annotating: Path,
+    wired: tuple[FakeSource, FakeExecutor],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, _ = wired
+    pr = "https://github.com/acme/app/pull/7"
+    outcome_written(
+        annotating,
+        {
+            "outcome": "resolved",
+            "details": "opened a PR",
+            "artifacts": [{"kind": "github:pr", "url": pr}],
+        },
+    )
+    monkeypatch.setenv(
+        "GITHUB_TOKEN_COMMAND", shlex.join([sys.executable, "-c", "raise SystemExit(3)"])
+    )
+    unauthorized = httpx.MockTransport(lambda request: httpx.Response(401))
+    monkeypatch.setattr(
+        verify,
+        "verify",
+        lambda report, client=None: REAL_VERIFY(report, httpx.Client(transport=unauthorized)),
+    )
+
+    result = runner.invoke(cli.app, [*RUN_ARGV, "--config", str(annotating)])
+
+    assert result.exit_code == 1
+    assert "GITHUB_TOKEN_COMMAND" in result.stdout
+    lines = json_lines(result.stdout)
+    assert not any(line["message"] == "run complete" for line in lines)
+    (error,) = [line for line in lines if line["message"] == "run error"]
+    assert error["stage"] == "verify"
+    assert error["exit_code"] == 0
+    assert error["report"]["outcome"] == OutcomeStatus.RESOLVED, "the agent's report is kept"
+    assert error["report"]["details"] == "opened a PR"
+    assert error["report"]["artifacts"][0]["url"] == pr
+    assert error["report"]["verified"] is None, "verification never reached a verdict"
+    assert [key for key, _ in source.annotations] == ["VUL-1"]
+    assert "opened a PR" in source.annotations[0][1]
+    assert source.blocked == ["VUL-1"]
 
 
 # --- model: the track's model reaches the rendered command -------------------
