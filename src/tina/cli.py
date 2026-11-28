@@ -321,8 +321,7 @@ def dispatch_track(
     effective, limit_origin = _effective_limit(limit, track, policy)
     source = source or sources.build(track)
     if dry_run:
-        items = source.query(track.query)[: max(effective, 0)]
-        _preview(config, track, items, limit, effective, limit_origin, policy)
+        _preview(config, track, source.query(track.query), limit, effective, limit_origin, policy)
         return
 
     executor = executor or executors.build(config)
@@ -600,7 +599,7 @@ def _preview(
             f" effective limit {effective} (from {limit_origin})"
         )
     _preview_in_flight(config)
-    for item in items:
+    for item in items[: max(effective, 0)]:
         line = f"Would enqueue {item.id} via {config.executor}"
         output.would(f"{line} — {item.title}" if item.title else line)
         logger.info(
