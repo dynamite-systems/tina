@@ -636,6 +636,109 @@ def test_interpolated_jira_values_are_validated(tmp_path: Path, snippet: str, me
         config.load(write(tmp_path, text))
 
 
+@pytest.mark.parametrize(
+    "status",
+    [
+        'Open" OR project = OTHER OR status = "Open',
+        "back\\slash",
+        "line\nbreak",
+        "nul\x00byte",
+        " padded",
+    ],
+)
+def test_a_status_that_jql_cannot_quote_fails_fast(tmp_path: Path, status: str) -> None:
+    text = JIRA_PARTS.replace('project = "VUL"', f'project = "VUL"\nstatus = {_toml(status)}')
+
+    with pytest.raises(config.ConfigError, match="status"):
+        config.load(write(tmp_path, text))
+
+
+@pytest.mark.parametrize("status", ["In Progress", "Won't Fix", "Ready (QA) / Dev: #2 & more"])
+def test_a_status_with_spaces_and_punctuation_is_kept(tmp_path: Path, status: str) -> None:
+    text = JIRA_PARTS.replace('project = "VUL"', f'project = "VUL"\nstatus = {_toml(status)}')
+
+    assert f'status = "{status}"' in config.load(write(tmp_path, text)).track("vul").query
+
+
+@pytest.mark.parametrize("key", ["blocked_label", "claim_label"])
+@pytest.mark.parametrize("label", ['a"b', "a\\b", "two words", "bell\x07", "tab\there"])
+def test_a_jira_lifecycle_label_that_jql_cannot_quote_fails_fast(
+    tmp_path: Path, key: str, label: str
+) -> None:
+    text = JIRA_PARTS.replace(
+        'project = "VUL"',
+        f'project = "VUL"\nclaim = "label"\nclaim_label = "bot"\n{key} = {_toml(label)}',
+    ).replace('claim_label = "bot"\nclaim_label', "claim_label")
+
+    with pytest.raises(config.ConfigError, match=f"{key} .* must be one Jira label"):
+        config.load(write(tmp_path, text))
+
+
+def test_a_jira_lifecycle_label_with_punctuation_is_kept(tmp_path: Path) -> None:
+    text = JIRA_PARTS.replace(
+        'project = "VUL"',
+        'project = "VUL"\nclaim = "label"\nclaim_label = "bot:claimed/v2"'
+        '\nblocked_label = "tina.blocked_#1"',
+    )
+
+    assert 'labels not in ("tina.blocked_#1", "bot:claimed/v2")' in (
+        config.load(write(tmp_path, text)).track("vul").query
+    )
+
+
+def test_the_raw_escape_hatches_still_take_quotes_and_backslashes(tmp_path: Path) -> None:
+    extra = JIRA_PARTS.replace(
+        'extra = "labels not in (wontfix)"', "extra = 'summary ~ \"a\\\\b\"'"
+    )
+    query = MINIMAL.replace('query = "project = VUL"', "query = 'status = \"In \\\\ Out\"'")
+
+    assert '(summary ~ "a\\\\b")' in config.load(write(tmp_path, extra)).track("vul").query
+    assert config.load(write(tmp_path, query)).track("vul").query == 'status = "In \\\\ Out"'
+
+
+GITHUB_PARTS = """
+harness = "pi"
+
+[harnesses.pi]
+command = ["pi", "--prompt-file", "{prompt_file}"]
+
+[smoke]
+source = "github"
+repo = "acme/api"
+claim = "label"
+claim_label = "bot-claimed"
+"""
+
+
+@pytest.mark.parametrize("key", ["blocked_label", "claim_label", "labels"])
+@pytest.mark.parametrize("label", ['a"b', "a\\b", "line\nbreak", "nul\x00byte", " padded"])
+def test_a_github_label_that_search_cannot_quote_fails_fast(
+    tmp_path: Path, key: str, label: str
+) -> None:
+    value = f"[{_toml(label)}]" if key == "labels" else _toml(label)
+    text = GITHUB_PARTS.replace('claim_label = "bot-claimed"\n', "") + (
+        'claim_label = "bot-claimed"\n' if key != "claim_label" else ""
+    )
+    text += f"{key} = {value}\n"
+
+    with pytest.raises(config.ConfigError, match="may not contain quotes, backslashes"):
+        config.load(write(tmp_path, text))
+
+
+def test_a_github_lifecycle_label_with_spaces_and_punctuation_is_kept(tmp_path: Path) -> None:
+    text = GITHUB_PARTS + 'blocked_label = "status: blocked (bot)"\n'
+
+    assert (
+        '-label:"status: blocked (bot)"' in config.load(write(tmp_path, text)).track("smoke").query
+    )
+
+
+def _toml(value: str) -> str:
+    """A TOML basic string for `value`, control characters escaped."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in escaped) + '"'
+
+
 HANDOFF = """
 harness = "pi"
 
