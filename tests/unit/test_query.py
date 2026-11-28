@@ -19,7 +19,7 @@ def test_jira_query_builds_the_universal_predicates_in_order() -> None:
 
     assert jql == (
         'project = VUL AND status = "Open" AND "Team" in ("Payments", "Search")'
-        ' AND assignee IS EMPTY AND (labels IS EMPTY OR labels not in ("tina-blocked"))'
+        ' AND assignee IS EMPTY AND (labels IS EMPTY OR labels != "tina-blocked")'
         " AND (labels not in (wontfix)) ORDER BY created ASC"
     )
 
@@ -53,7 +53,8 @@ def test_jira_query_excludes_the_claim_label_under_label_claims() -> None:
         blocked_label="tina-blocked",
     )
 
-    assert 'labels not in ("tina-blocked", "bot-claimed")' in jql
+    assert '(labels IS EMPTY OR labels != "tina-blocked")' in jql
+    assert '(labels IS EMPTY OR labels != "bot-claimed")' in jql
     assert "currentUser" not in jql
 
 
