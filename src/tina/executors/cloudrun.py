@@ -49,6 +49,7 @@ class CloudRunExecutor:
         client: Any = None,
         sleep: Callable[[float], None] = time.sleep,
         executions_client: Any = None,
+        env: dict[str, str] | None = None,
     ) -> None:
         # Required keys are enforced by CloudRunOptions at config load, so a
         # misconfigured job fails before the first query runs, not after.
@@ -57,6 +58,9 @@ class CloudRunExecutor:
         self._client = client
         self._sleep = sleep
         self._executions_client = executions_client
+        # Set over the job's own environment for each execution; nothing else
+        # of the dispatcher's environment reaches the worker.
+        self.env = env or {}
 
     @property
     def client(self) -> Any:
@@ -85,7 +89,12 @@ class CloudRunExecutor:
         request = run_v2.RunJobRequest(
             name=job,
             overrides=run_v2.RunJobRequest.Overrides(
-                container_overrides=[run_v2.RunJobRequest.Overrides.ContainerOverride(args=args)]
+                container_overrides=[
+                    run_v2.RunJobRequest.Overrides.ContainerOverride(
+                        args=args,
+                        env=[run_v2.EnvVar(name=k, value=v) for k, v in self.env.items()],
+                    )
+                ]
             ),
         )
         self._run_job(request, job)

@@ -5,6 +5,7 @@ Not optional — this is how anyone tries Tina without cloud infrastructure.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -20,8 +21,10 @@ class LocalExecutor:
 
     name = "local"
 
-    def __init__(self, config_path: Path | str) -> None:
+    def __init__(self, config_path: Path | str, env: dict[str, str] | None = None) -> None:
         self.config_path = Path(config_path)
+        # Set over the inherited environment, so an override wins over it.
+        self.env = env or {}
 
     def enqueue(self, track: str, item_id: str | None = None) -> None:
         command = [sys.executable, "-m", "tina", "run", "--track", track]
@@ -30,7 +33,7 @@ class LocalExecutor:
         command += ["--config", str(self.config_path)]
         log.info("worker starting", extra={"track": track, "item": item_id or ""})
         try:
-            completed = subprocess.run(command, check=False)
+            completed = subprocess.run(command, check=False, env=os.environ | self.env)
         except OSError as exc:
             raise ExecutorError(f"local executor could not start a worker: {exc}") from exc
         log.info(

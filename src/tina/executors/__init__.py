@@ -13,9 +13,9 @@ __all__ = ["Executor", "ExecutorError", "LocalExecutor", "CloudRunExecutor", "bu
 def build(config: Config) -> Executor:
     """Instantiate the executor a config selects."""
     if config.executor == "local":
-        return LocalExecutor(config_path=config.path)
+        return LocalExecutor(config_path=config.path, env=config.worker_env)
     if config.executor == "cloudrun":
-        return CloudRunExecutor(config.cloudrun_options(), config.path)
+        return CloudRunExecutor(config.cloudrun_options(), config.path, env=config.worker_env)
     raise ExecutorError(
         f"unknown executor {config.executor!r}",
         fix=f"Set executor to one of: {', '.join(EXECUTORS)}.",
