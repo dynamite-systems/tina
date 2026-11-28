@@ -18,14 +18,16 @@ from pydantic.fields import FieldInfo
 
 from tina.config import Config, TrackConfig
 
+#: Fields the loader sets from the table key rather than reading from the
+#: table. `name` is the track's identity; a table that sets it to anything but
+#: its own key fails at load, so it is not documented as a key.
+INTERNAL: frozenset[str] = frozenset({"name"})
+
 #: Keys `tina config-options` documents, with the meaning of each. The field
 #: definitions carry the type and default; the prose lives here so the model
 #: stays readable. A key added to `TrackConfig` without a line here fails
 #: `tests/unit/test_introspect.py`.
 DESCRIPTIONS: dict[str, str] = {
-    "name": (
-        "The table name. Identifies the track — what `--track <name>` selects, case-insensitively."
-    ),
     "mode": (
         '`"queue"` runs the source query and hands each worker one item; `"sweep"` launches '
         "one worker with no item, and the skill discovers, dedupes, and delivers the work."
@@ -115,6 +117,8 @@ def options() -> list[Option]:
     """One row per track key: name, type, requiredness, default, description."""
     rows = []
     for key, info in TrackConfig.model_fields.items():
+        if key in INTERNAL:
+            continue
         rows.append(
             Option(
                 key=key,
@@ -154,6 +158,10 @@ def options_text() -> str:
 
 def options_json() -> str:
     schema = TrackConfig.model_json_schema()
+    for key in INTERNAL:
+        schema["properties"].pop(key, None)
+        if key in schema.get("required", []):
+            schema["required"].remove(key)
     for key, description in DESCRIPTIONS.items():
         if key in schema.get("properties", {}):
             schema["properties"][key]["description"] = description
