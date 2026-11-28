@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from tina.models import WorkItem
+from tina.query import jira_query
 from tina.sources.base import SourceError
 from tina.sources.jira import SEARCH_PATH, JiraSource, render_adf
 
@@ -334,6 +335,58 @@ def test_claimed_under_claim_none_is_empty_without_a_search() -> None:
         raise AssertionError("claim = 'none' has no claims to count")
 
     assert source(handler, claim_policy="none").claimed("project = VUL") == []
+
+
+def transition_track_query(policy: str, label: str | None) -> str:
+    return jira_query(
+        "VUL",
+        None,
+        {},
+        None,
+        claim_policy=policy,
+        claim_label=label,
+        claim_transition="Start Progress",
+        blocked_label="tina-blocked",
+    )
+
+
+@pytest.mark.parametrize(("policy", "label"), [("assign", None), ("label", "bot-claimed")])
+def test_claimed_refuses_a_claim_transition_track(policy: str, label: str | None) -> None:
+    """A claimed item has left the queued status, so no inversion of the queue
+    query finds it: an inverted `status = "Open"` keeps only reopened items,
+    which the queue count already offers back. Where the transition lands is
+    not known, so the count is refused rather than reported wrong."""
+    jql = transition_track_query(policy, label)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        searched = json.loads(request.content)["jql"]
+        raise AssertionError(f"the count is refused before any search, but searched {searched!r}")
+
+    jira = source(
+        handler, claim_policy=policy, claim_label=label, claim_transition="Start Progress"
+    )
+    with pytest.raises(SourceError) as caught:
+        jira.claimed(jql)
+
+    assert "claim_transition" in str(caught.value)
+    assert "Start Progress" in str(caught.value)
+
+
+def test_a_claim_transition_track_still_offers_back_reopened_bot_held_items() -> None:
+    """Refusing the in-flight count leaves the queue query, re-eligibility included, alone."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["jql"])
+        reopened = issue("VUL-2", assignee={"accountId": BOT})
+        return httpx.Response(200, json={"issues": [issue(), reopened]})
+
+    jql = transition_track_query("assign", None)
+    items = source(handler, claim_transition="Start Progress").query(jql)
+
+    assert sent == [jql]
+    assert "(assignee IS EMPTY OR assignee = currentUser())" in jql
+    assert [item.id for item in items] == ["VUL-1", "VUL-2"]
 
 
 # --- handoff: a label consumed at claim (ADR-020) -----------------------------
