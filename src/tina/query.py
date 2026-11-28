@@ -9,10 +9,11 @@ blocked, not claimed, stable sort order. `query` on the track stays the full
 override for anything that does not fit, and `jira_scope` narrows such a
 query by the same `filters` without imposing those invariants.
 
-Every value interpolated here has been validated by the config model
-(charset, shape) before it arrives, so the builders concatenate without
-escaping. They are pure string functions, imported by `tina.config` — nothing
-here touches a tracker.
+Every value interpolated here — `query` and `extra` aside, the deliberate raw
+escape hatches — has been validated by the config model (charset, shape)
+before it arrives, so the builders concatenate without escaping. They are
+pure string functions, imported by `tina.config` — nothing here touches a
+tracker.
 """
 
 from __future__ import annotations

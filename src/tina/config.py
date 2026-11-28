@@ -113,8 +113,16 @@ _JIRA_PROJECT = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _JIRA_FIELD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-\[\]\.]*$")
 _JIRA_VALUE = re.compile(r"^[A-Za-z0-9 _\-'&.:/]+$")
 _GITHUB_REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
-_GITHUB_LABEL = re.compile(r'^[^"\s][^"]*$')
-_JIRA_LABEL = re.compile(r'^[^"\s]+$')
+# Quoted values (status, labels) refuse the quote, the backslash that escapes
+# it, and control characters; spaces and other punctuation are legitimate.
+_JIRA_STATUS = re.compile(r'^[^"\\\s][^"\\\x00-\x1f\x7f]*$')
+_GITHUB_LABEL = re.compile(r'^[^"\\\s][^"\\\x00-\x1f\x7f]*$')
+_JIRA_LABEL = re.compile(r'^[^"\\\s\x00-\x1f\x7f]+$')
+
+_GITHUB_LABEL_RULE = (
+    "may not contain quotes, backslashes, or control characters, or start with whitespace"
+)
+_JIRA_LABEL_RULE = "no whitespace, quotes, backslashes, or control characters"
 
 
 class ConfigError(TinaError, ValueError):
@@ -346,6 +354,16 @@ class TrackConfig(BaseModel):
             raise ValueError(f"project {value!r} must be a Jira project key (letters, digits, _)")
         return value
 
+    @field_validator("status")
+    @classmethod
+    def _check_status(cls, value: str | None) -> str | None:
+        if value is not None and not _JIRA_STATUS.fullmatch(value):
+            raise ValueError(
+                f"status {value!r} may not contain quotes, backslashes, or control characters,"
+                " or start with whitespace"
+            )
+        return value
+
     @field_validator("filters")
     @classmethod
     def _check_filters(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -374,8 +392,21 @@ class TrackConfig(BaseModel):
     def _check_labels(cls, value: list[str]) -> list[str]:
         for label in value:
             if not _GITHUB_LABEL.fullmatch(label):
-                raise ValueError(f"label {label!r} may not contain quotes or start with whitespace")
+                raise ValueError(f"label {label!r} {_GITHUB_LABEL_RULE}")
         return value
+
+    @model_validator(mode="after")
+    def _check_lifecycle_labels(self) -> TrackConfig:
+        # The query builders quote these, by the rules of the track's source.
+        for key in ("blocked_label", "claim_label"):
+            label = getattr(self, key)
+            if label is None or self.source is None:
+                continue
+            if self.source == "jira" and not _JIRA_LABEL.fullmatch(label):
+                raise ValueError(f"{key} {label!r} must be one Jira label: {_JIRA_LABEL_RULE}")
+            if self.source == "github" and not _GITHUB_LABEL.fullmatch(label):
+                raise ValueError(f"{key} {label!r} {_GITHUB_LABEL_RULE}")
+        return self
 
     @model_validator(mode="after")
     def _check_claim_policy(self) -> TrackConfig:
@@ -398,9 +429,7 @@ class TrackConfig(BaseModel):
     @classmethod
     def _check_handoff_label(cls, value: str | None) -> str | None:
         if value is not None and not _JIRA_LABEL.fullmatch(value):
-            raise ValueError(
-                f"handoff_label {value!r} must be one Jira label: no whitespace or quotes"
-            )
+            raise ValueError(f"handoff_label {value!r} must be one Jira label: {_JIRA_LABEL_RULE}")
         return value
 
     @field_validator("env")
