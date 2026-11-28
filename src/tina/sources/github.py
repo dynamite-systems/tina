@@ -66,6 +66,10 @@ class Label(BaseModel):
     name: str = ""
 
 
+class Milestone(BaseModel):
+    title: str = ""
+
+
 class Issue(BaseModel):
     """A GitHub issue, narrowed to what Tina reads.
 
@@ -80,6 +84,7 @@ class Issue(BaseModel):
     html_url: AnyHttpUrl | None = None
     assignees: list[User] = Field(default_factory=list)
     labels: list[Label] = Field(default_factory=list)
+    milestone: Milestone | None = None
     #: The payload this was validated from, kept for `WorkItem.raw`.
     raw: dict[str, Any] = Field(default_factory=dict, exclude=True)
 
@@ -176,10 +181,11 @@ class GitHubSource:
         """Fetch the issue and re-check the query's structured qualifiers.
 
         Search has no number qualifier, so the predicate is evaluated in code:
-        state, assignee emptiness, `label:` present, `-label:` absent — the
-        same token grammar `claimed_search` scans. Qualifiers outside that set
-        (`repo:`, `is:issue`) were true at dispatch and cannot silently change,
-        so they pass.
+        state, assignee emptiness, `label:` present, `-label:` absent, and the
+        milestone — the same token grammar `claimed_search` scans. Qualifiers
+        that cannot change after dispatch (`repo:`, `is:issue`, `author:`)
+        pass. Anything else is a condition this re-check cannot evaluate, and
+        raises rather than passing as satisfied.
         """
         return _matches_qualifiers(self._issue(_number(item_id)), q)
 
@@ -373,15 +379,23 @@ _STATE_QUALIFIERS = {
     "state:closed": "closed",
 }
 
+#: Qualifiers that were true at dispatch and cannot change afterwards, or that
+#: only order results. Negated forms are immutable too.
+_IMMUTABLE_QUALIFIERS = frozenset({"is:issue", "is:pr", "type:issue", "type:pr"})
+_IMMUTABLE_KEYS = frozenset({"repo", "org", "user", "author", "created", "sort"})
+
 
 def _matches_qualifiers(issue: Issue, q: str) -> bool:
     """Evaluate the query's structured qualifiers against a fetched issue.
 
     A `label:` value is a comma list meaning any-of — `label:fix,chore` is
     GitHub search's OR — and its negation excludes an issue carrying any of
-    them. Two `label:` tokens AND together, as in search.
+    them. Two `label:` tokens AND together, as in search. A token that is
+    neither evaluated here nor immutable raises: an unchecked mutable condition
+    must not pass as satisfied.
     """
     labels = {name.lower() for name in issue.label_names}
+    milestone = issue.milestone.title.lower() if issue.milestone else None
     for token in _QUERY_TOKEN.findall(q):
         lowered = token.lower()
         if lowered in _STATE_QUALIFIERS:
@@ -393,9 +407,35 @@ def _matches_qualifiers(issue: Issue, q: str) -> bool:
         elif lowered.startswith("label:"):
             if not _label_values(lowered) & labels:
                 return False
-        elif lowered.startswith("-label:") and _label_values(lowered.removeprefix("-")) & labels:
-            return False
+        elif lowered.startswith("-label:"):
+            if _label_values(lowered.removeprefix("-")) & labels:
+                return False
+        elif lowered.startswith("milestone:"):
+            if milestone != _milestone_value(lowered):
+                return False
+        elif lowered.startswith("-milestone:"):
+            if milestone == _milestone_value(lowered.removeprefix("-")):
+                return False
+        elif lowered == "no:milestone":
+            if milestone is not None:
+                return False
+        elif not _is_immutable(lowered):
+            raise SourceError(
+                f"github: the eligibility re-check cannot evaluate {token!r} in {q!r}",
+                fix="Drop the term from the track query, or express it with state, "
+                "no:assignee, label:, or milestone: qualifiers.",
+            )
     return True
+
+
+def _is_immutable(token: str) -> bool:
+    positive = token.removeprefix("-")
+    return positive in _IMMUTABLE_QUALIFIERS or positive.split(":", 1)[0] in _IMMUTABLE_KEYS
+
+
+def _milestone_value(token: str) -> str:
+    """The milestone title a `milestone:` token names, unquoted and lowercased."""
+    return token.split(":", 1)[1].strip('"')
 
 
 def _label_values(token: str) -> set[str]:

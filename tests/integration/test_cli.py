@@ -21,6 +21,7 @@ import tina
 from tina import cli, config, control, executors, harness, log, sources, verify
 from tina.models import OutcomeReport, OutcomeStatus, WorkItem
 from tina.sources.base import ClaimPrognosis
+from tina.sources.github import GitHubSource
 
 # The one URL the stubbed verifier considers real.
 GOOD_ARTIFACT = "https://example.test/pr/1"
@@ -1326,6 +1327,72 @@ def test_the_re_check_runs_under_claim_none_too(
     assert result.exit_code == 0
     assert source.rechecked == [("VUL-1", "project = VUL")]
     assert last_record(result.stdout)["effective_status"] == OutcomeStatus.NO_ACTION_NEEDED
+
+
+def test_a_github_milestone_change_after_dispatch_stops_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dispatched on milestone v1, moved to v2 before the worker starts.
+
+    The real GitHub adapter over fake HTTP, under claim = "none", where the
+    re-check is the only guard: no write reaches the tracker and the harness
+    never runs.
+    """
+    ran = tmp_path / "harness-ran"
+    track = tmp_path / "tracks" / "remediate"
+    track.mkdir(parents=True)
+    (track / "SKILL.md").write_text("# Remediate the vulnerability\n")
+    touch = f"import pathlib; pathlib.Path({str(ran)!r}).touch()"
+    path = tmp_path / "tina.toml"
+    path.write_text(
+        f"""
+harness = "fake"
+tracks_dir = "tracks"
+
+[harnesses.fake]
+command = ["{sys.executable}", "-c", "{touch}", "{{prompt_file}}"]
+
+[gh]
+source = "github"
+repo = "acme/api"
+query = "repo:acme/api is:issue is:open milestone:v1"
+track = "remediate"
+result = "github:pr"
+claim = "none"
+"""
+    )
+    milestone = {"title": "v1"}
+    requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        issue = {"number": 7, "title": "t", "state": "open", "milestone": milestone}
+        if request.url.path == "/search/issues":
+            return httpx.Response(200, json={"items": [issue]})
+        return httpx.Response(200, json=issue)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(
+        sources,
+        "build",
+        lambda track, client=client: GitHubSource(repo="acme/api", client=client, bot_login="bot"),
+    )
+    executor = FakeExecutor()
+    monkeypatch.setattr(executors, "build", lambda config: executor)
+
+    dispatched = runner.invoke(cli.app, ["dispatch", "--track", "gh", "--config", str(path)])
+    assert dispatched.exit_code == 0
+    assert executor.enqueued == [("gh", "acme/api#7")]
+
+    milestone["title"] = "v2"
+    result = runner.invoke(
+        cli.app, ["run", "--track", "gh", "--item", "acme/api#7", "--config", str(path)]
+    )
+
+    assert result.exit_code == 0
+    assert last_record(result.stdout)["effective_status"] == OutcomeStatus.NO_ACTION_NEEDED
+    assert all(method == "GET" for method, _ in requests), "no claim or other write"
+    assert not ran.exists(), "the harness must not run"
 
 
 def test_an_eligible_item_proceeds_to_the_claim(

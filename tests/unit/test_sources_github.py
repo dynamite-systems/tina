@@ -26,6 +26,7 @@ def issue(
     assignees: list[str] | None = None,
     labels: list[str] | None = None,
     state: str = "open",
+    milestone: str | None = None,
 ) -> dict[str, Any]:
     return {
         "number": number,
@@ -35,6 +36,7 @@ def issue(
         "assignees": [{"login": login} for login in assignees or []],
         "labels": [{"name": name} for name in labels or []],
         "state": state,
+        "milestone": {"title": milestone} if milestone else None,
     }
 
 
@@ -480,6 +482,40 @@ def test_unstructured_qualifiers_are_the_dispatch_querys_job() -> None:
     payload = issue(labels=["bug"])
 
     assert matching_source(payload).matches("42", "repo:acme/api is:issue label:bug") is True
+
+
+def test_a_milestone_change_no_longer_matches() -> None:
+    """Moved off the queried milestone between dispatch and worker start."""
+    q = "repo:acme/api is:open milestone:v1"
+
+    assert matching_source(issue(milestone="v1")).matches("42", q) is True
+    assert matching_source(issue(milestone="v2")).matches("42", q) is False
+    assert matching_source(issue()).matches("42", q) is False
+
+
+def test_matches_reads_negated_quoted_and_absent_milestones() -> None:
+    assert matching_source(issue(milestone="Q3 2026")).matches("42", 'milestone:"q3 2026"') is True
+    assert matching_source(issue(milestone="v1")).matches("42", "-milestone:v1") is False
+    assert matching_source(issue(milestone="v2")).matches("42", "-milestone:v1") is True
+    assert matching_source(issue()).matches("42", "no:milestone") is True
+    assert matching_source(issue(milestone="v1")).matches("42", "no:milestone") is False
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "repo:acme/api is:open assignee:alice",
+        "repo:acme/api is:open comments:>5",
+        "repo:acme/api is:open updated:>2026-01-01",
+        "repo:acme/api is:open label:bug OR label:fix",
+        "repo:acme/api is:open crash",
+    ],
+)
+def test_a_predicate_the_re_check_cannot_evaluate_is_rejected(q: str) -> None:
+    """A mutable condition that was not checked must not pass as satisfied."""
+    with pytest.raises(SourceError) as caught:
+        matching_source(issue(labels=["bug"])).matches("42", q)
+    assert "eligibility re-check" in str(caught.value)
 
 
 # --- lifecycle write-back: annotate and block (ADR-013) ----------------------
