@@ -190,6 +190,80 @@ def test_github_enterprise_uses_the_configured_api_host(monkeypatch: pytest.Monk
     )
 
 
+@pytest.mark.parametrize(
+    ("web", "api"),
+    [
+        (
+            "https://ghe.example/acme/api/pull/7",
+            "https://ghe.example/api/v3/repos/acme/api/issues/7",
+        ),
+        (
+            "https://ghe.example/acme/api/issues/629#issuecomment-55",
+            "https://ghe.example/api/v3/repos/acme/api/issues/comments/55",
+        ),
+        (
+            "https://ghe.example/acme/api/pull/7#discussion_r99",
+            "https://ghe.example/api/v3/repos/acme/api/pulls/comments/99",
+        ),
+    ],
+)
+def test_github_enterprise_web_urls_map_to_the_api(
+    monkeypatch: pytest.MonkeyPatch, web: str, api: str
+) -> None:
+    monkeypatch.setenv("GITHUB_API_URL", "https://ghe.example/api/v3")
+    assert verify.api_url(web) == api
+
+
+def test_github_enterprise_cloud_web_host_maps_to_its_api_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GHE.com puts the API on `api.<sub>.ghe.com`, the web on `<sub>.ghe.com`."""
+    monkeypatch.setenv("GITHUB_API_URL", "https://api.acme.ghe.com")
+    assert (
+        verify.api_url("https://acme.ghe.com/acme/api/pull/7")
+        == "https://api.acme.ghe.com/repos/acme/api/issues/7"
+    )
+
+
+def test_github_enterprise_api_urls_pass_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_API_URL", "https://ghe.example/api/v3")
+    for url in (
+        "https://ghe.example/api/v3/repos/acme/api/issues/7",
+        "https://ghe.example/api/v3/repos/acme/api",
+    ):
+        assert verify.api_url(url) == url
+
+
+def test_an_unconfigured_enterprise_host_passes_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_API_URL", "https://ghe.example/api/v3")
+    url = "https://ghe.evil.test/acme/api/pull/7"
+    assert verify.api_url(url) == url
+    monkeypatch.delenv("GITHUB_API_URL")
+    assert verify.api_url("https://ghe.example/acme/api/pull/7") == (
+        "https://ghe.example/acme/api/pull/7"
+    )
+
+
+def test_verification_fetches_the_enterprise_api_resource_with_the_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Enterprise web page is a 404 to a token; the API resource is not."""
+    monkeypatch.setenv("GITHUB_API_URL", "https://ghe.example/api/v3")
+    monkeypatch.setenv("GH_TOKEN", "ghp_x")
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("Authorization", "")))
+        return httpx.Response(200 if request.url.path.startswith("/api/v3/") else 404)
+
+    result = verify.verify(
+        report(OutcomeStatus.RESOLVED, "https://ghe.example/o/r/pull/1"), client(handler)
+    )
+
+    assert result.verified is True
+    assert seen == [("https://ghe.example/api/v3/repos/o/r/issues/1", "Bearer ghp_x")]
+
+
 def test_jira_browse_maps_to_the_issue_api(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JIRA_BASE_URL", "https://acme.atlassian.net")
     assert (
