@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from tina import executors
-from tina.config import CloudRunOptions, Config, ConfigError
+from tina.config import CloudRunOptions, Config, ConfigError, load
 from tina.executors.base import ExecutorError
 from tina.executors.cloudrun import RUNNING_HORIZON, CloudRunExecutor
 from tina.executors.local import LocalExecutor
@@ -347,3 +347,89 @@ def test_cloudrun_running_lists_the_tracks_own_job() -> None:
 
     assert executor.running("vul") == ["VUL-1"]
     assert executions.parents == ["projects/p/locations/r/jobs/factory-vul"]
+
+
+# --- effective path overrides reach the worker ------------------------------
+
+
+def overridden(tmp_path: Path, executor: str) -> Config:
+    path = tmp_path / "tina.toml"
+    path.write_text(
+        f'harness = "pi"\nexecutor = "{executor}"\n'
+        'tracks_dir = "file-tracks"\nartifacts_dir = "file-artifacts"\n'
+        '[harnesses.pi]\ncommand = ["pi", "{prompt_file}"]\n'
+        '[executors.cloudrun]\nproject = "p"\nregion = "r"\njob = "j"\n'
+    )
+    return load(
+        path, tracks_dir="lib-tracks", artifacts_dir="lib-artifacts", control="lib-control.toml"
+    )
+
+
+def test_local_worker_env_carries_the_library_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over the inherited environment, which still reaches the worker otherwise.
+    The control file is dispatcher-only and never forwarded."""
+    monkeypatch.setenv("TINA_TRACKS_DIR", "env-tracks")
+    monkeypatch.setenv("UNRELATED", "kept")
+    envs: list[dict[str, str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        envs.append(kwargs["env"])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    executors.build(overridden(tmp_path, "local")).enqueue("reap")
+
+    (env,) = envs
+    assert env["TINA_TRACKS_DIR"] == "lib-tracks"
+    assert env["TINA_ARTIFACTS_DIR"] == "lib-artifacts"
+    assert env["UNRELATED"] == "kept"
+    assert "TINA_CONTROL" not in env
+
+
+def test_local_worker_inherits_the_environment_without_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TINA_TRACKS_DIR", "env-tracks")
+    envs: list[dict[str, str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        envs.append(kwargs["env"])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    config = overridden(tmp_path, "local")
+
+    executors.build(load(config.path)).enqueue("reap")
+
+    (env,) = envs
+    assert env["TINA_TRACKS_DIR"] == "env-tracks"
+    assert "TINA_ARTIFACTS_DIR" not in env, "the file value needs no forwarding"
+
+
+def test_cloudrun_worker_env_carries_only_the_library_overrides(tmp_path: Path) -> None:
+    """The job's own environment stays in charge of anything not overridden."""
+    client = FakeJobsClient()
+    executor = executors.build(overridden(tmp_path, "cloudrun"))
+    assert isinstance(executor, CloudRunExecutor)
+    executor._client = client
+
+    executor.enqueue("reap")
+
+    (request,) = client.requests
+    env = {var.name: var.value for var in request.overrides.container_overrides[0].env}
+    assert env == {"TINA_TRACKS_DIR": "lib-tracks", "TINA_ARTIFACTS_DIR": "lib-artifacts"}
+
+
+def test_cloudrun_worker_env_is_untouched_without_overrides(tmp_path: Path) -> None:
+    client = FakeJobsClient()
+    executor = executors.build(load(overridden(tmp_path, "cloudrun").path))
+    assert isinstance(executor, CloudRunExecutor)
+    executor._client = client
+
+    executor.enqueue("reap")
+
+    (request,) = client.requests
+    assert list(request.overrides.container_overrides[0].env) == []

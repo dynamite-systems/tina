@@ -2691,3 +2691,56 @@ def test_a_model_override_must_be_in_the_models_list(
 
     record = cli.run_item(config.load(modelled), "vul", "VUL-1", model="own-model")
     assert record is not None
+
+
+# --- path overrides reach the worker a real executor spawns -----------------
+
+# Each tier names its own tracks and artifacts directories, each holding a
+# different skill, so the prompt the worker built says which tier it obeyed.
+TIERS = ("file", "env", "library")
+
+
+def tiered_sweep_project(root: Path) -> Path:
+    """A sweep config whose file tier conflicts with every other tier."""
+    script = root / "agent.py"
+    script.write_text(
+        "import pathlib, sys\n"
+        "prompt = pathlib.Path(sys.argv[1]).read_text()\n"
+        "pathlib.Path(sys.argv[3], 'prompt.md').write_text(prompt)\n"
+        "pathlib.Path(sys.argv[2], 'outcome.json').write_text("
+        '\'{"outcome": "no_action_needed", "details": "none"}\')\n'
+    )
+    for tier in TIERS:
+        skill = root / f"{tier}-tracks" / "reap"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(f"# Reap from the {tier} tier\n")
+    path = root / "tina.toml"
+    path.write_text(
+        SWEEP_CONFIG.format(python=sys.executable, script=script)
+        .replace(
+            'tracks_dir = "tracks"', 'tracks_dir = "file-tracks"\nartifacts_dir = "file-artifacts"'
+        )
+        .replace('"{outcome_dir}"]', '"{outcome_dir}", "{session_dir}"]')
+    )
+    return path
+
+
+@pytest.mark.parametrize("winner", TIERS)
+def test_a_local_worker_obeys_the_dispatchers_effective_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, winner: str
+) -> None:
+    """A real `tina run` subprocess: skill and artifact destination both come
+    from the tier that won in the dispatcher — library over env over file."""
+    path = tiered_sweep_project(tmp_path)
+    overrides: dict[str, Any] = {}
+    if winner in ("env", "library"):
+        monkeypatch.setenv(config.TRACKS_DIR_VAR, "env-tracks")
+        monkeypatch.setenv(config.ARTIFACTS_DIR_VAR, "env-artifacts")
+    if winner == "library":
+        overrides = {"tracks_dir": "library-tracks", "artifacts_dir": "library-artifacts"}
+
+    cli.dispatch_track(config.load(path, **overrides), "reap")
+
+    captured = [p.relative_to(tmp_path) for p in tmp_path.glob("*-artifacts/sweep/prompt.md")]
+    assert captured == [Path(f"{winner}-artifacts/sweep/prompt.md")]
+    assert f"# Reap from the {winner} tier" in (tmp_path / captured[0]).read_text()

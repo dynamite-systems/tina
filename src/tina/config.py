@@ -444,6 +444,11 @@ class Config(BaseModel):
     # Where each run's session directory gets copied after the harness exits.
     # None skips the copy; {session_dir} still substitutes either way.
     artifacts_dir: Path | None = None
+    # The explicit overrides `load` received, as the variables a worker reads
+    # them back from. Executors forward these, so the worker they spawn
+    # resolves the same tracks and artifacts as the dispatcher. The control
+    # file is dispatcher-only and never forwarded.
+    worker_env: dict[str, str] = Field(default_factory=dict)
     harnesses: dict[str, HarnessConfig] = Field(default_factory=dict)
     executors: ExecutorOptions = Field(default_factory=ExecutorOptions)
     tracks: dict[str, TrackConfig] = Field(default_factory=dict)
@@ -599,6 +604,11 @@ def parse(
             "artifacts_dir": artifacts_dir
             or os.environ.get(ARTIFACTS_DIR_VAR)
             or raw.get("artifacts_dir"),
+            "worker_env": {
+                var: str(value)
+                for var, value in ((TRACKS_DIR_VAR, tracks_dir), (ARTIFACTS_DIR_VAR, artifacts_dir))
+                if value
+            },
             "models": raw.get("models", []),
             "harnesses": harnesses,
             "executors": dict(_tables(raw.get("executors", {}), path, "executors")),
