@@ -46,9 +46,11 @@ def jira_query(
     "assign"` with a transition, items the bot holds that are still in the
     queued status are offered back: the transition, not the assignee, is what
     excludes an item, so a bot-held item still queued was reopened upstream
-    and belongs in the queue again. The blocked and claim labels are excluded
-    with the `labels IS EMPTY OR` guard, because JQL's `not in` does not match
-    issues that have no labels at all.
+    and belongs in the queue again. The blocked and claim labels are each
+    excluded by their own `(labels IS EMPTY OR labels != "x")` clause: the
+    guard because JQL's `!=` does not match issues that have no labels at all,
+    and one clause per label so `claimed_label_jql` can invert the claim label
+    alone, leaving the blocked exclusion in place.
     """
     clauses = [f"project = {project}", f'status = "{status or DEFAULT_JIRA_STATUS}"']
     clauses += _filter_clauses(filters)
@@ -56,10 +58,9 @@ def jira_query(
         clauses.append("(assignee IS EMPTY OR assignee = currentUser())")
     else:
         clauses.append("assignee IS EMPTY")
-    excluded = [label for label in (blocked_label, claim_label) if label]
-    if excluded:
-        quoted = ", ".join(f'"{label}"' for label in excluded)
-        clauses.append(f"(labels IS EMPTY OR labels not in ({quoted}))")
+    for label in (blocked_label, claim_label):
+        if label:
+            clauses.append(f'(labels IS EMPTY OR labels != "{label}")')
     if extra:
         clauses.append(f"({extra})")
     return " AND ".join(clauses) + " ORDER BY created ASC"
