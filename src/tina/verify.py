@@ -94,13 +94,15 @@ def api_url(url: str) -> str:
     GitHub: `github.com/o/r/pull/7` → `api.github.com/repos/o/r/issues/7` (a
     pull request is an issue to the issues API, and the check is existence);
     `…#issuecomment-N` → the comment; a commit, a release tag, the repository.
-    `GITHUB_API_URL` swaps the API host for GitHub Enterprise. Jira:
+    `GITHUB_API_URL` swaps the API host for GitHub Enterprise, and its web
+    host's links translate the same way (`ghe.example/o/r/pull/7` →
+    `ghe.example/api/v3/repos/o/r/issues/7`). Jira:
     `<base>/browse/KEY-1` → `<base>/rest/api/3/issue/KEY-1`, when the host is
     the configured `JIRA_BASE_URL`. Every other URL passes through untouched.
     """
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
-    if host in {"github.com", "www.github.com"}:
+    if host in {"github.com", "www.github.com"} or _is_enterprise_web(host, parts.path):
         return _github_api(parts.path, parts.fragment) or url
     jira_base = os.environ.get("JIRA_BASE_URL", "")
     jira_host = (urlsplit(jira_base).hostname or "").lower()
@@ -109,6 +111,26 @@ def api_url(url: str) -> str:
         if match:
             return f"{jira_base.rstrip('/')}/rest/api/3/issue/{match.group(1)}"
     return url
+
+
+def _is_enterprise_web(host: str, path: str) -> bool:
+    """Whether a URL is a web page of the GitHub Enterprise that
+    `GITHUB_API_URL` names. GHES serves its API under `/api/v3` on the web
+    host; GHE.com serves it from `api.<web host>`. A URL already under the API
+    is not a web page."""
+    base = os.environ.get("GITHUB_API_URL")
+    if not base or not host:
+        return False
+    api = urlsplit(base)
+    api_host = (api.hostname or "").lower()
+    api_path = api.path.rstrip("/")
+    web_host = api_host.removeprefix("api.")
+    if host != web_host:
+        return False
+    if host == api_host:
+        # Same host: only an API path prefix tells web pages from API resources.
+        return bool(api_path) and path != api_path and not path.startswith(f"{api_path}/")
+    return True
 
 
 def _github_api(path: str, fragment: str) -> str | None:
