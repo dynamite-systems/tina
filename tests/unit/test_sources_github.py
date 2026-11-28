@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tina.credentials import CredentialError
 from tina.models import WorkItem
 from tina.sources.base import SourceError
 from tina.sources.github import NO_ASSIGNEE, GitHubSource
@@ -699,3 +700,53 @@ def test_without_a_token_command_a_401_is_not_retried() -> None:
     with pytest.raises(SourceError, match="401"):
         source(handler).get("42")
     assert calls == 1
+
+
+def _failing_token_command(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """A mint that is broken mid-run: it exits non-zero with no token."""
+    script = tmp_path / "mint.py"
+    script.write_text("import sys\nsys.stderr.write('mint down')\nsys.exit(1)\n")
+    monkeypatch.setenv("GITHUB_TOKEN_COMMAND", f"{sys.executable} {script}")
+
+
+def _stale_source(monkeypatch: pytest.MonkeyPatch, tmp_path, seen: list[str]) -> GitHubSource:
+    _failing_token_command(monkeypatch, tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.path}")
+        return httpx.Response(401, json={"message": "Bad credentials"})
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(handler), headers={"Authorization": "Bearer ghs_stale"}
+    )
+    return GitHubSource(repo=REPO, client=client, bot_login=BOT)
+
+
+def test_a_failed_re_mint_during_write_back_is_logged_and_swallowed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, item: WorkItem, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Write-back is best-effort: a broken mint must not stop the block (#90)."""
+    seen: list[str] = []
+    src = _stale_source(monkeypatch, tmp_path, seen)
+
+    with caplog.at_level(logging.WARNING):
+        src.annotate(item, "run ended failed")
+        src.block(item)
+
+    assert seen == [
+        f"POST /repos/{REPO}/issues/42/comments",
+        f"POST /repos/{REPO}/issues/42/labels",
+    ], "the block is still attempted after the annotation fails"
+    messages = [record.message for record in caplog.records]
+    assert "annotate failed" in messages
+    assert "block failed" in messages
+
+
+def test_a_failed_re_mint_outside_write_back_stays_loud(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Only the best-effort lifecycle writes swallow it; a read still raises."""
+    src = _stale_source(monkeypatch, tmp_path, [])
+
+    with pytest.raises(CredentialError, match="produced no token"):
+        src.get("42")
