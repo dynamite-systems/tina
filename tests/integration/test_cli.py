@@ -664,6 +664,27 @@ def test_a_dry_run_with_no_matches_exits_zero(
     assert "0 items matched (limit 5)." in plain(result.stderr)
 
 
+@pytest.mark.parametrize(("limit", "previewed"), [("2", ["VUL-1", "VUL-2"]), ("0", [])])
+def test_a_dry_run_reports_every_match_but_previews_only_the_limit(
+    project: Path,
+    wired: tuple[FakeSource, FakeExecutor],
+    limit: str,
+    previewed: list[str],
+) -> None:
+    """`matched` means what a real dispatch means by it; the limit bounds only the launches."""
+    result = runner.invoke(
+        cli.app,
+        ["dispatch", "--track", "vul", "--limit", limit, "--config", str(project), "--dry-run"],
+    )
+    lines = json_lines(result.stdout)
+
+    assert result.exit_code == 0
+    assert [line["item"] for line in lines if line["message"] == "would enqueue"] == previewed
+    assert lines[0]["matched"] == 3
+    assert lines[0]["in_flight"] == 0, "the dry-run in-flight assumption is unchanged"
+    assert f"3 items matched (limit {limit})." in plain(result.stderr)
+
+
 def test_the_would_enqueue_line_keeps_the_enqueued_schema(
     project: Path, wired: tuple[FakeSource, FakeExecutor]
 ) -> None:
@@ -722,7 +743,7 @@ def test_the_dry_run_preview_lands_on_stderr(
         "  Would enqueue VUL-1 via local — VUL-1",
         "  Would enqueue VUL-2 via local — VUL-2",
         "",
-        "2 items matched (limit 2).",
+        "3 items matched (limit 2).",
         "",
         "Run without --dry-run to enqueue.",
     ]
@@ -2002,7 +2023,7 @@ def test_a_dry_run_previews_the_effective_limit(
     assert result.exit_code == 0
     assert previewed == ["VUL-1", "VUL-2"]
     assert "Would apply control policy from TINA_CONTROL_INLINE" in plain(result.stderr)
-    assert "2 items matched (limit 2)." in plain(result.stderr)
+    assert "3 items matched (limit 2)." in plain(result.stderr)
 
 
 def test_run_ignores_a_paused_control_plane(
