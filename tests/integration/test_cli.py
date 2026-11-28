@@ -2615,6 +2615,21 @@ def test_config_options_needs_no_config() -> None:
     assert "max_concurrency (" in result.stdout
 
 
+def test_dispatch_refuses_a_track_renamed_onto_another(
+    project: Path, wired: tuple[FakeSource, FakeExecutor]
+) -> None:
+    """A [vul] table claiming name = "audit" would enqueue workers for [audit]."""
+    text = project.read_text().replace('track = "remediate"', 'track = "remediate"\nname = "audit"')
+    project.write_text(text + '\n[audit]\nsource = "jira"\nquery = "project = AUD"\n')
+    _, executor = wired
+
+    result = runner.invoke(cli.app, ["dispatch", "--track", "vul", "--config", str(project)])
+
+    assert result.exit_code == 1
+    assert "name 'audit'" in plain(result.stderr)
+    assert executor.enqueued == []
+
+
 def test_config_options_markdown_and_json() -> None:
     md = runner.invoke(cli.app, ["config-options", "--format", "markdown"])
     js = runner.invoke(cli.app, ["config-options", "--format", "json"])

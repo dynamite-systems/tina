@@ -572,9 +572,16 @@ def parse(
                 f"{path}: unexpected top-level key {name!r}; expected one of "
                 f"{', '.join(sorted(_SCALAR_KEYS))} or a track table"
             )
+        # The table key is the track's identity: dispatch enqueues it and the
+        # worker looks it up by it. A `name` that differs would split the two.
+        if table.get("name", name) != name:
+            raise ConfigError(
+                f"{path}: [{name}]: name {table['name']!r} conflicts with the table key;"
+                " a track is named by its table"
+            )
         track = _build(
             TrackConfig,
-            {"name": name, "track": name, **table},
+            {"track": name, **table, "name": name},
             path,
             f"[{name}]",
         )
