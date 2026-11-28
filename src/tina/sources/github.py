@@ -258,7 +258,9 @@ class GitHubSource:
                 f"/repos/{self.repo}/issues/{_number(item.id)}/comments",
                 json={"body": comment},
             )
-        except SourceError as exc:
+        except (SourceError, credentials.CredentialError) as exc:
+            # A 401 mid-run re-mints the token; a broken mint is still only a
+            # failed write-back here, and must not stop the block that follows.
             log.warning("annotate failed", extra={"item": item.id, "error": str(exc)})
             return
         log.info("item annotated", extra={"item": item.id})
@@ -276,7 +278,7 @@ class GitHubSource:
                 f"/repos/{self.repo}/issues/{_number(item.id)}/labels",
                 json={"labels": [self.blocked_label]},
             )
-        except SourceError as exc:
+        except (SourceError, credentials.CredentialError) as exc:
             log.warning("block failed", extra={"item": item.id, "error": str(exc)})
             return
         log.info("item blocked", extra={"item": item.id, "label": self.blocked_label})
