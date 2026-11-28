@@ -315,7 +315,7 @@ def dispatch_track(
         return
 
     if track.mode == "sweep":
-        _dispatch_sweep(config, track, policy, executor, dry_run)
+        _dispatch_sweep(config, track, policy, executor, dry_run, governor)
         return
 
     effective, limit_origin = _effective_limit(limit, track, policy)
@@ -476,6 +476,7 @@ def _dispatch_sweep(
     policy: control.LoadedPolicy,
     executor: Executor | None,
     dry_run: bool,
+    governor: Governor | None = None,
 ) -> None:
     """Enqueue exactly one worker with no item. No source, no query.
 
@@ -483,7 +484,9 @@ def _dispatch_sweep(
     skill discovers its own work. The control file still gates it — a sweep
     launch counts as one worker, so `max_concurrency = 0` launches nothing —
     and so does a sweep worker still in flight, or an hour-long sweep on a
-    15-minute scheduler stacks four deep (ADR-016).
+    15-minute scheduler stacks four deep (ADR-016). A governor is asked and
+    told as on any cycle (ADR-017), with a ceiling of that one worker; no
+    query runs, so it hears that nothing matched.
     """
     if policy.max_concurrency is not None and policy.max_concurrency < 1:
         workers, limit_origin = 0, "max_concurrency"
@@ -497,6 +500,9 @@ def _dispatch_sweep(
 
     executor = executor or executors.build(config)
     in_flight = executor.running(track.name)
+    ceiling = workers
+    cap, limit_origin = _governed(governor, track.name, ceiling, len(in_flight), limit_origin)
+    workers = min(cap, 1)
     if workers and in_flight:
         workers, limit_origin = 0, "in_flight"
     logger.info(
@@ -508,6 +514,16 @@ def _dispatch_sweep(
         logger.info("enqueued", extra=_sweep_fields(track.name, config.executor))
     elif in_flight:
         logger.info("already in flight", extra=_sweep_fields(track.name, config.executor))
+    _report_to_governor(
+        governor,
+        track.name,
+        ceiling=ceiling,
+        cap=cap,
+        in_flight=len(in_flight),
+        budget=workers,
+        matched=0,
+        launched=workers,
+    )
 
 
 def _sweep_dispatch_fields(
