@@ -569,7 +569,8 @@ follows. It is the only runner token; `tina validate` rejects any other bare
 
 A harness table may carry `retry` rules: output markers that mean the
 failure clears on its own — a model provider shedding load, a per-minute
-quota — and a ladder of waits, one retry per entry. Rules are tried in
+quota — and a ladder of waits, one retry per entry, each a finite,
+nonnegative number of seconds checked at load. Rules are tried in
 configured order, most specific first, and the first that matches decides the
 schedule; once its ladder is spent the failure stands. With rules set, the
 harness's output is relayed line by line so the markers can be seen — to
