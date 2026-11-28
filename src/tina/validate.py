@@ -33,6 +33,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 from tina.config import Config, ConfigError, TrackConfig
 from tina.config import load as load_config
@@ -175,6 +178,10 @@ def check_track(config: Config, track: TrackConfig, tracks_root: Path) -> list[s
     skill_md = skill_dir / SKILL_FILE
     if not skill_md.is_file():
         return [f"{config.path}: [{track.name}]: skill not found at {skill_md}"]
+    try:
+        skill_md.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [f"{skill_md}: could not read skill: {exc}"]
     errors = []
     errors.extend(check_frontmatter(skill_dir))
     errors.extend(check_router_paths_closure(skill_dir))
@@ -184,30 +191,50 @@ def check_track(config: Config, track: TrackConfig, tracks_root: Path) -> list[s
     return errors
 
 
-def parse_frontmatter(text: str) -> dict[str, str] | None:
+class FrontmatterError(ValueError):
+    """Frontmatter delimiters are present but the block is not a YAML mapping."""
+
+
+def parse_frontmatter(text: str) -> dict[str, Any] | None:
+    """Decode the leading `---` block with the safe YAML loader.
+
+    None means there is no terminated block. `yaml.safe_load` constructs only
+    plain scalars, lists and mappings; a custom or Python tag is a YAML error.
+    """
     if not text.startswith("---\n"):
         return None
     end = text.find("\n---\n", 4)
     if end == -1:
         return None
-    fields: dict[str, str] = {}
-    for line in text[4:end].splitlines():
-        if not line.strip() or ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        fields[key.strip()] = value.strip()
+    try:
+        fields = yaml.safe_load(text[4:end])
+    except yaml.YAMLError as exc:
+        raise FrontmatterError(f"frontmatter is not valid YAML: {exc}") from None
+    if not isinstance(fields, dict):
+        raise FrontmatterError("frontmatter must be a YAML mapping")
     return fields
 
 
 def check_frontmatter(skill_dir: Path) -> list[str]:
     skill_md = skill_dir / SKILL_FILE
-    fm = parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+    try:
+        fm = parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+    except FrontmatterError as exc:
+        return [f"{skill_md}: {exc} (Agent Skills spec)"]
     if fm is None:
         return [f"{skill_md}: missing or unterminated YAML frontmatter (Agent Skills spec)"]
 
     errors = []
-    name = fm.get("name", "")
-    description = fm.get("description", "")
+    for key in ("name", "description"):
+        if fm.get(key) is not None and not isinstance(fm[key], str):
+            errors.append(
+                f"{skill_md}: frontmatter {key!r} must be a string, "
+                f"not {type(fm[key]).__name__} (Agent Skills spec)"
+            )
+    if errors:
+        return errors
+    name = fm.get("name") or ""
+    description = fm.get("description") or ""
     if not name:
         errors.append(f"{skill_md}: frontmatter 'name' is required (Agent Skills spec)")
     else:
