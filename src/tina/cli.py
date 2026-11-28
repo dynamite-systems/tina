@@ -668,6 +668,11 @@ def run_item(
     workspace; verification follows its cleanup, before recording and write-back.
     No callback runs on a preview or an early return. Callback exceptions propagate.
 
+    A failure after a successful claim is still a Tina failure and still raises,
+    but first leaves a `run error` record and applies `on_failure` to the item
+    (`_run_error`). The skill is read before the claim, so a missing skill fails
+    with nothing written to the tracker.
+
     The executor is built only to ask `run_url()` — the worker's own log link,
     which the record carries for every outcome. Nothing is enqueued here, and
     construction is deliberately cheap: no client exists until an enqueue.
@@ -713,6 +718,10 @@ def run_item(
         _preview_run(config, track, source, item, started)
         return None
 
+    # Preflight, before any tracker write: a skill that cannot be read fails
+    # now, rather than after the claim has made the item invisible to dispatch.
+    prompt.read_skill(config.track_dir(track))
+
     executor = executor or executors.build(config)
     run_url = executor.run_url()
 
@@ -748,13 +757,23 @@ def run_item(
         )
 
     harness_config = config.harness_config()
-    with tempfile.TemporaryDirectory(prefix="tina-") as tmp:
-        workdir = Path(tmp)
-        text = prompt.build(config.track_dir(track), item, harness.outcome_path(workdir))
-        result = runner(harness_config, text, workdir, model=track.model, env=track.env)
-        capture(result.session_dir, config.artifacts_path(), item.id)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tina-") as tmp:
+            workdir = Path(tmp)
+            text = prompt.build(config.track_dir(track), item, harness.outcome_path(workdir))
+            result = runner(harness_config, text, workdir, model=track.model, env=track.env)
+            capture(result.session_dir, config.artifacts_path(), item.id)
+    except Exception as exc:
+        _run_error(track, source, item, "agent", exc, None, None, started, run_url)
+        raise
 
-    report = verifier(result.report)
+    try:
+        report = verifier(result.report)
+    except Exception as exc:
+        _run_error(
+            track, source, item, "verify", exc, result.report, result.exit_code, started, run_url
+        )
+        raise
     record = _record(track.name, item.id, report, result.exit_code, started, run_url)
     _write_back(track, source, item, record)
     return record
@@ -957,6 +976,69 @@ def _failure_comment(record: RunRecord) -> str:
         lines.append(details)
     if record.run_url:
         lines.append(f"Run logs: {record.run_url}")
+    return "\n\n".join(lines)
+
+
+def _run_error(
+    track: TrackConfig,
+    source: Source,
+    item: WorkItem,
+    stage: Literal["agent", "verify"],
+    exc: Exception,
+    report: OutcomeReport | None,
+    exit_code: int | None,
+    started: float,
+    run_url: str | None,
+) -> None:
+    """Record a claimed run that Tina could not finish, then apply `on_failure`.
+
+    The caller re-raises: this is a Tina failure and still exits nonzero, never
+    an agent outcome. `stage` says where it stopped — running the agent, or
+    verifying its report. A report the agent already wrote is logged as written;
+    `verified` stays unset because verification reached no verdict.
+
+    Under `on_failure = "annotate"` the item is annotated and blocked, as for a
+    bad outcome, so it does not sit claimed and unexplained. Under `"leave"`
+    the tracker is untouched. A write-back problem is logged and never replaces
+    the original exception.
+    """
+    logger.error(
+        "run error",
+        extra={
+            "track": track.name,
+            "item": item.id,
+            "stage": stage,
+            "error": f"{type(exc).__name__}: {exc}",
+            "report": report.model_dump(mode="json") if report is not None else None,
+            "exit_code": exit_code,
+            "duration_seconds": round(time.monotonic() - started, 3),
+            "run_url": run_url,
+        },
+    )
+    if track.on_failure != "annotate":
+        return
+    try:
+        source.annotate(item, _error_comment(stage, report, run_url))
+        source.block(item)
+    except Exception as write_back:
+        logger.warning("write-back failed", extra={"item": item.id, "error": str(write_back)})
+
+
+def _error_comment(stage: str, report: OutcomeReport | None, run_url: str | None) -> str:
+    """Like `_failure_comment`, for a run that ended in an error rather than an
+    outcome. The error text itself stays in the logs: it can carry helper
+    output that does not belong on a ticket."""
+    where = "verifying the agent's report" if stage == "verify" else "running the agent"
+    lines = [
+        f"Automated run stopped with an error while {where}; blocking this item from re-dispatch."
+    ]
+    if report is not None and report.details:
+        details = report.details
+        if len(details) > _DETAILS_LIMIT:
+            details = details[:_DETAILS_LIMIT] + "…"
+        lines.append(f"The agent reported {report.outcome}: {details}")
+    if run_url:
+        lines.append(f"Run logs: {run_url}")
     return "\n\n".join(lines)
 
 
