@@ -127,8 +127,12 @@ def _control(config: Config) -> Check:
     policy = control.load(config.control_path())
     if policy.origin == "defaults":
         return Check("control policy", True, "none configured; defaults apply")
-    if policy.paused and policy.max_concurrency == 0:
-        return Check("control policy", False, f"{policy.origin}: invalid, failing closed (paused)")
+    if policy.problem is not None:
+        return Check(
+            "control policy",
+            False,
+            f"{policy.origin}: invalid, failing closed (paused): {policy.problem}",
+        )
     throttle = "unset" if policy.max_concurrency is None else policy.max_concurrency
     return Check(
         "control policy",

@@ -169,6 +169,39 @@ def test_an_invalid_control_file_reads_as_failing_closed(
     assert "failing closed" in checks["control policy"].detail
 
 
+def test_an_unreadable_control_file_reads_as_failing_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory raises on read: a broken mount, not a policy."""
+    monkeypatch.setenv("TINA_CONTROL", str(tmp_path))
+
+    checks = by_name(diagnose(project(tmp_path), build_source=lambda track: FakeSource()))
+
+    assert not checks["control policy"].ok
+    assert "failing closed" in checks["control policy"].detail
+    assert "unreadable" in checks["control policy"].detail
+
+
+@pytest.mark.parametrize(
+    ("policy", "detail"),
+    [
+        ("paused = true\nmax_concurrency = 0", "paused true, max_concurrency 0"),
+        ("paused = true", "paused true, max_concurrency unset"),
+        ("max_concurrency = 0", "paused false, max_concurrency 0"),
+    ],
+)
+def test_a_deliberate_pause_or_zero_throttle_is_valid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, detail: str
+) -> None:
+    """A paused-zero policy is a valid operator choice, not a fail-closed error."""
+    monkeypatch.setenv("TINA_CONTROL_INLINE", policy)
+
+    checks = by_name(diagnose(project(tmp_path), build_source=lambda track: FakeSource()))
+
+    assert checks["control policy"].ok
+    assert checks["control policy"].detail == f"TINA_CONTROL_INLINE: {detail}"
+
+
 def test_a_bad_config_is_the_only_check(tmp_path: Path) -> None:
     path = tmp_path / "tina.toml"
     path.write_text("nonsense = [")
