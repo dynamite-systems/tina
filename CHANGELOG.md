@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.8](https://github.com/dynamite-systems/tina/compare/v0.1.7...v0.1.8) (2026-12-01)
+
+
+### Features
+
+* **connector:** the protocol as code, and tina-source-github through it ([#70](https://github.com/dynamite-systems/tina/issues/70)) ([a84b834](https://github.com/dynamite-systems/tina/commit/a84b834a26199c17b486d9a43dc101774b23fa66))
+
+
+### Bug Fixes
+
+* **harness:** expose the outcome path to the agent as TINA_OUTCOME_PATH ([#117](https://github.com/dynamite-systems/tina/issues/117)) ([7f83161](https://github.com/dynamite-systems/tina/commit/7f831613b648fb35487be6ae124129295c5e948b))
+
+
+### Documentation
+
+* **adr:** connectors are processes; the contract is a protocol ([#69](https://github.com/dynamite-systems/tina/issues/69)) ([46f16fc](https://github.com/dynamite-systems/tina/commit/46f16fc60dfa8b79929fd4631a82fdd08421ece2))
+
 ## [0.1.7](https://github.com/dynamite-systems/tina/compare/v0.1.6...v0.1.7) (2026-11-20)
 
 
