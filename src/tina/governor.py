@@ -12,6 +12,10 @@ gate is read at dispatch and nowhere else).
 Both calls are best-effort from the dispatcher's point of view: a governor
 that raises is logged and treated as absent for the cycle, so a broken
 feedback loop degrades to the static cap rather than stopping dispatch.
+
+One `tina dispatch --track a --track b ...` call asks the same governor about
+every track it dispatches, and tracks run concurrently: a governor may see
+several tracks in one process, and must be safe to call from several threads.
 """
 
 from __future__ import annotations
