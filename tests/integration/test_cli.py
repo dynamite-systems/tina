@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
@@ -2769,6 +2770,214 @@ def test_a_broken_governor_degrades_to_the_ceiling(project: Path, records: io.St
     assert len(executor.enqueued) == 2
     assert "governor failed" in records.getvalue()
     assert governor.recorded, "record still runs; the governor gets to see the cycle"
+
+
+# --- several tracks in one dispatch call ----------------------------------------
+
+
+SECOND_TRACK = """
+[bug]
+source = "jira"
+query = "project = BUG"
+track = "remediate"
+"""
+
+
+class BrokenSource(FakeSource):
+    def query(self, q: str) -> list[WorkItem]:
+        raise RuntimeError("tracker unreachable")
+
+
+class StuckSource(FakeSource):
+    """A tracker whose query hangs until released."""
+
+    def __init__(self, items: list[WorkItem]) -> None:
+        super().__init__(items)
+        self.release = threading.Event()
+
+    def query(self, q: str) -> list[WorkItem]:
+        self.release.wait(5)
+        return list(self.items)
+
+
+@pytest.fixture
+def two_tracks(project: Path) -> Path:
+    project.write_text(project.read_text() + SECOND_TRACK)
+    return project
+
+
+def wire_by_track(monkeypatch: pytest.MonkeyPatch, by_track: dict[str, Source]) -> FakeExecutor:
+    """Point `sources.build` at one fake per track name, and `executors.build`
+    at one shared fake executor."""
+    executor = FakeExecutor()
+    monkeypatch.setattr(sources, "build", lambda track, client=None, **kw: by_track[track.name])
+    monkeypatch.setattr(executors, "build", lambda config: executor)
+    return executor
+
+
+def test_a_failing_track_does_not_stop_the_next(
+    two_tracks: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = wire_by_track(
+        monkeypatch, {"vul": BrokenSource(items("VUL-1")), "bug": FakeSource(items("BUG-1"))}
+    )
+
+    result = runner.invoke(
+        cli.app, ["dispatch", "--track", "vul", "--track", "bug", "--config", str(two_tracks)]
+    )
+
+    assert result.exit_code == 1
+    assert executor.enqueued == [("bug", "BUG-1")]
+    failures = [line for line in json_lines(result.stdout) if line["level"] == "error"]
+    assert [(line["track"], line["message"]) for line in failures] == [
+        ("vul", "tracker unreachable")
+    ]
+    assert json_lines(result.stdout)[-1]["failed"] == ["vul"]
+
+
+def test_a_disabled_or_unknown_track_is_isolated_too(
+    two_tracks: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    two_tracks.write_text(two_tracks.read_text() + "enabled = false\n")
+    executor = wire_by_track(monkeypatch, {"vul": FakeSource(items("VUL-1"))})
+
+    result = runner.invoke(
+        cli.app,
+        ["dispatch", "--track", "bug", "--track", "nope", "--track", "vul"]
+        + ["--config", str(two_tracks)],
+    )
+
+    assert result.exit_code == 1
+    assert executor.enqueued == [("vul", "VUL-1")]
+    failures = {
+        line["track"]: line["message"]
+        for line in json_lines(result.stdout)
+        if line["level"] == "error"
+    }
+    assert "disabled" in failures["bug"]
+    assert "no track named 'nope'" in failures["nope"]
+
+
+def test_several_healthy_tracks_exit_zero(
+    two_tracks: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = wire_by_track(
+        monkeypatch, {"vul": FakeSource(items("VUL-1")), "bug": FakeSource(items("BUG-1"))}
+    )
+
+    result = runner.invoke(
+        cli.app, ["dispatch", "--track", "vul", "--track", "bug", "--config", str(two_tracks)]
+    )
+
+    assert result.exit_code == 0, plain(result.stderr)
+    assert sorted(executor.enqueued) == [("bug", "BUG-1"), ("vul", "VUL-1")]
+
+
+def test_a_paused_multi_track_dispatch_builds_no_source(
+    two_tracks: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TINA_CONTROL_INLINE", "paused = true")
+    executor = FakeExecutor()
+    loads: list[object] = []
+    real_load = control.load
+
+    def counting_load(*args: Any, **kwargs: Any) -> control.LoadedPolicy:
+        loads.append(args)
+        return real_load(*args, **kwargs)
+
+    def no_build(track: TrackConfig, client: object = None, **kw: object) -> Source:
+        raise AssertionError("a paused dispatch must never build a source")
+
+    monkeypatch.setattr(control, "load", counting_load)
+    monkeypatch.setattr(sources, "build", no_build)
+    monkeypatch.setattr(executors, "build", lambda config: executor)
+
+    result = runner.invoke(
+        cli.app, ["dispatch", "--track", "vul", "--track", "bug", "--config", str(two_tracks)]
+    )
+
+    assert result.exit_code == 0, plain(result.stderr)
+    assert executor.enqueued == []
+    assert len(loads) == 1, "the policy is read once per call"
+    paused = [
+        line["track"] for line in json_lines(result.stdout) if line["message"] == "dispatch paused"
+    ]
+    assert sorted(paused) == ["bug", "vul"]
+
+
+def test_a_multi_track_dry_run_previews_each_track_and_enqueues_nothing(
+    two_tracks: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    by_track = {"vul": FakeSource(items("VUL-1")), "bug": FakeSource(items("BUG-1"))}
+    monkeypatch.setattr(sources, "build", lambda track, client=None, **kw: by_track[track.name])
+
+    def no_executor(config: Config) -> None:
+        raise AssertionError("a dry run must never build an executor")
+
+    monkeypatch.setattr(executors, "build", no_executor)
+
+    result = runner.invoke(
+        cli.app,
+        ["dispatch", "--track", "vul", "--track", "bug", "--config", str(two_tracks), "--dry-run"],
+    )
+
+    assert result.exit_code == 0, plain(result.stderr)
+    would = [
+        (line["track"], line["item"])
+        for line in json_lines(result.stdout)
+        if line["message"] == "would enqueue"
+    ]
+    assert would == [("vul", "VUL-1"), ("bug", "BUG-1")], "one track at a time, in order"
+    assert plain(result.stderr).count("Dry run") == 2
+
+
+def test_a_track_past_its_deadline_is_counted_failed(
+    two_tracks: Path, records: io.StringIO
+) -> None:
+    stuck, executor = StuckSource(items("VUL-1")), FakeExecutor()
+    try:
+        failed = cli.dispatch_tracks(
+            config.load(two_tracks),
+            ["vul", "bug"],
+            sources={"vul": stuck, "bug": FakeSource(items("BUG-1"))},
+            executor=executor,
+            deadline=0.2,
+        )
+    finally:
+        stuck.release.set()
+
+    assert failed == ["vul"]
+    assert ("bug", "BUG-1") in executor.enqueued
+    assert "did not finish within 0.2s" in records.getvalue()
+
+
+def test_dispatch_paces_the_query_by_source(project: Path) -> None:
+    paced: list[str] = []
+
+    cli.dispatch_track(
+        config.load(project),
+        "vul",
+        source=FakeSource(items("VUL-1")),
+        executor=FakeExecutor(),
+        pace=paced.append,
+    )
+
+    assert paced == ["jira"]
+
+
+def test_the_pacer_spaces_calls_to_one_source() -> None:
+    now = [100.0]
+    slept: list[float] = []
+    pacer = cli._Pacer({"github": 2.0}, clock=lambda: now[0], sleep=slept.append)
+
+    pacer.wait("github")
+    pacer.wait("github")
+    pacer.wait("jira")
+    pacer.wait("github")
+    now[0] = 110.0
+    pacer.wait("github")
+
+    assert slept == [2.0, 4.0], "jira is unpaced; a later call after the gap waits for nothing"
 
 
 # --- introspection and admission commands -----------------------------------

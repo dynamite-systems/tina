@@ -28,6 +28,7 @@ Tina is a library with a CLI in front of it. Two data-plane subcommands:
 
 ```
 tina dispatch --track vul               # what the scheduler calls
+tina dispatch --track vul --track bug   # several tracks, one call per cadence
 tina run --track vul --item VUL-123     # what the executor spawns; also local dev
 ```
 
@@ -253,6 +254,17 @@ the seam for adaptive throughput — halve on a failure burst, climb on healthy
 deep-backlog cycles — reading signals Tina does not model. Tina ships no
 governor; it can only lower the ceiling, and one that raises is treated as
 absent for the cycle.
+
+`dispatch` takes `--track` more than once, so a deployment runs one scheduler
+per distinct cadence rather than one per track. The control policy is read
+once per call, and paused still exits before any source is built. Each track
+then runs in isolation, a few at a time, with its own error handling and
+deadline: a track that raises — disabled and unknown tracks included — or
+overruns logs one error record carrying its `track`, the rest still dispatch, and the call
+exits 1. Queries to one source are spaced apart so tracks sharing a token stay
+inside its search limit (GitHub: 30 a minute). The governor is still asked per
+track, so a deployment governor may see several tracks in one process, from
+several threads at once.
 
 **Worker** takes a single work item identifier, claims it, runs the agent once,
 and records the outcome. One item = one run = one container = one log stream.
