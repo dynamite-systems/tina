@@ -10,10 +10,13 @@ The typer commands are a thin shell: they parse argv, load config, and turn a
 from __future__ import annotations
 
 import os
+import queue
 import shlex
 import tempfile
+import threading
 import time
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -50,6 +53,19 @@ DEFAULT_CONFIG = Path("tina.toml")
 #: Live workers a queue track may have when nothing — `--limit`, the track,
 #: the control file — says otherwise. Conservative on purpose.
 DEFAULT_LIMIT = 1
+
+#: Tracks one multi-track `dispatch` runs at once. Each track is a handful of
+#: tracker and executor calls, so the bound is on open connections, not CPU.
+DISPATCH_CONCURRENCY = 4
+
+#: Seconds one track of a multi-track `dispatch` may take before it is counted
+#: failed and the call moves on without it.
+TRACK_DEADLINE = 300.0
+
+#: Minimum seconds between two queries to one source, across every track in a
+#: call. Tracks on one source share its token, and GitHub search allows 30
+#: requests a minute per token.
+SOURCE_PACING: Mapping[str, float] = {"github": 60 / 30}
 
 logger = log.get_logger("tina")
 
@@ -103,7 +119,12 @@ def _global_options(
 
 @app.command()
 def dispatch(
-    track: TrackOption,
+    track: Annotated[
+        list[str],
+        typer.Option(
+            "--track", help="Track table in the config. Repeat to dispatch several tracks."
+        ),
+    ],
     limit: Annotated[
         int | None,
         typer.Option(
@@ -118,9 +139,20 @@ def dispatch(
         typer.Option("--dry-run", help="Preview the matched items without enqueueing anything."),
     ] = False,
 ) -> None:
-    """Run the source query and enqueue workers up to the effective cap."""
+    """Run the source query and enqueue workers up to the effective cap.
+
+    With several `--track`s, each track is isolated: one that fails is logged
+    and the rest still dispatch, and the call exits 1 if any failed.
+    """
+    names = list(dict.fromkeys(track))
     with _exit_on_tina_error("dispatch"):
-        dispatch_track(load_config(_config_path(config)), track, limit, dry_run=dry_run)
+        loaded = load_config(_config_path(config))
+        if len(names) == 1:
+            dispatch_track(loaded, names[0], limit, dry_run=dry_run)
+            return
+        failed = dispatch_tracks(loaded, names, limit, dry_run=dry_run)
+    if failed:
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -275,6 +307,9 @@ def dispatch_track(
     executor: Executor | None = None,
     dry_run: bool = False,
     governor: Governor | None = None,
+    *,
+    policy: control.LoadedPolicy | None = None,
+    pace: Callable[[str], None] | None = None,
 ) -> None:
     """Query, take up to the effective limit, enqueue one worker each.
 
@@ -306,10 +341,15 @@ def dispatch_track(
     A `governor`, when the deployment supplies one, may lower the ceiling
     further for this cycle and is told what the cycle did afterwards. Tina
     ships none; a governor that raises is treated as absent for the cycle.
+
+    `policy` is the control policy already read for this call, when a caller
+    dispatching several tracks read it once for all of them. `pace`, when
+    given, is called with the track's source name before the query runs.
     """
     track = config.track(track_name)
     _require_enabled(config, track)
-    policy = control.load(config.control_path())
+    if policy is None:
+        policy = control.load(config.control_path())
     if policy.paused:
         _paused_dispatch(track, policy, dry_run)
         return
@@ -321,6 +361,8 @@ def dispatch_track(
     effective, limit_origin = _effective_limit(limit, track, policy)
     source = source or sources.build(track, config=config)
     query = _query_for(track, source)
+    if pace is not None:
+        pace(track.source or "")
     if dry_run:
         items = source.query(query)[: max(effective, 0)]
         _preview(config, track, items, limit, effective, limit_origin, policy)
@@ -365,6 +407,157 @@ def dispatch_track(
         matched=len(items),
         launched=launched,
     )
+
+
+def dispatch_tracks(
+    config: Config,
+    track_names: Sequence[str],
+    limit: int | None = None,
+    *,
+    sources: Mapping[str, Source] | None = None,
+    executor: Executor | None = None,
+    dry_run: bool = False,
+    governor: Governor | None = None,
+    concurrency: int = DISPATCH_CONCURRENCY,
+    deadline: float = TRACK_DEADLINE,
+    pacing: Mapping[str, float] = SOURCE_PACING,
+) -> list[str]:
+    """`dispatch_track` for several tracks in one call. Returns the failed ones.
+
+    The control policy is read once, here: paused exits each track before any
+    source is built, exactly as a single dispatch does. Each track then runs
+    in its own thread, at most `concurrency` at a time, inside its own error
+    handling and `deadline`. A track that raises — a disabled or unknown one
+    included — or overruns its deadline logs one error record naming it and the
+    rest carry on; the caller decides what a nonempty result means. An
+    overrunning track's thread is abandoned, not stopped: it holds no slot and
+    does not keep the process alive.
+
+    Queries to one source are spaced `pacing[source]` seconds apart across
+    all tracks, so tracks sharing a token stay inside its search limit.
+
+    A dry run takes one track at a time, so each preview block prints whole.
+
+    The governor, when given, is asked per track as in `dispatch_track`, and
+    from several threads: it must be safe to call concurrently.
+    """
+    policy = control.load(config.control_path())
+    pacer = _Pacer(pacing)
+    given = sources or {}
+
+    def one(name: str) -> None:
+        dispatch_track(
+            config,
+            name,
+            limit,
+            source=given.get(name),
+            executor=executor,
+            dry_run=dry_run,
+            governor=governor,
+            policy=policy,
+            pace=pacer.wait,
+        )
+
+    names = list(dict.fromkeys(track_names))
+    isolated = _isolated(names, one, 1 if dry_run else concurrency, deadline)
+    failed = [name for name in names if name in isolated]
+    logger.info("dispatch complete", extra={"tracks": len(names), "failed": failed})
+    return failed
+
+
+def _isolated(
+    names: list[str], work: Callable[[str], None], concurrency: int, deadline: float
+) -> set[str]:
+    """Run `work(name)` per name, at most `concurrency` at once, each bounded
+    by `deadline` seconds. Returns the names that raised or overran.
+
+    The threads are daemons, so a track stuck past its deadline cannot hold
+    the process open after every other track is done.
+    """
+    done: queue.Queue[tuple[str, Exception | None]] = queue.Queue()
+    pending = deque(names)
+    running: dict[str, float] = {}
+    failed: set[str] = set()
+
+    def target(name: str) -> None:
+        try:
+            work(name)
+        except Exception as exc:
+            done.put((name, exc))
+        else:
+            done.put((name, None))
+
+    while pending or running:
+        while pending and len(running) < max(concurrency, 1):
+            name = pending.popleft()
+            running[name] = time.monotonic() + deadline
+            threading.Thread(
+                target=target, args=(name,), name=f"dispatch-{name}", daemon=True
+            ).start()
+        try:
+            name, exc = done.get(timeout=max(0.0, min(running.values()) - time.monotonic()))
+        except queue.Empty:
+            now = time.monotonic()
+            for name, due in list(running.items()):
+                if due <= now:
+                    del running[name]
+                    failed.add(name)
+                    _track_failed(
+                        name,
+                        TinaError(
+                            f"track {name!r} did not finish within {deadline:g}s",
+                            fix="Check the track's source and executor; the next call retries it.",
+                        ),
+                    )
+            continue
+        if name not in running:
+            continue  # finished after its deadline was already counted
+        del running[name]
+        if exc is not None:
+            failed.add(name)
+            _track_failed(name, exc)
+    return failed
+
+
+def _track_failed(name: str, exc: Exception) -> None:
+    """One structured record per failed track, plus the human block on stderr."""
+    message = str(exc) or type(exc).__name__
+    logger.error(message, extra={"command": "dispatch", "track": name, "error": type(exc).__name__})
+    if isinstance(exc, TinaError):
+        output.error(message, exc.cause, exc.fix)
+    else:
+        output.error(f"track {name!r}: {message}")
+
+
+class _Pacer:
+    """Space calls sharing a key at least `intervals[key]` seconds apart.
+
+    Each caller reserves the next free slot under the lock and sleeps outside
+    it, so concurrent tracks on one source queue up rather than burst.
+    """
+
+    def __init__(
+        self,
+        intervals: Mapping[str, float],
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._intervals = intervals
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._next: dict[str, float] = {}
+
+    def wait(self, key: str) -> None:
+        interval = self._intervals.get(key, 0.0)
+        if interval <= 0:
+            return
+        with self._lock:
+            now = self._clock()
+            slot = max(now, self._next.get(key, now))
+            self._next[key] = slot + interval
+        if slot > now:
+            self._sleep(slot - now)
 
 
 def _governed(
