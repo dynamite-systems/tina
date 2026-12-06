@@ -175,9 +175,13 @@ def _run_with_retries(
 
     deadline = time.monotonic() + timeout
     spent = [0] * len(rules)
+    output = ""
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, timeout, output=output)
         try:
-            returncode, output = _run_relaying(command, workdir, env, deadline - time.monotonic())
+            returncode, output = _run_relaying(command, workdir, env, remaining)
         except subprocess.TimeoutExpired as exc:
             raise subprocess.TimeoutExpired(command, timeout, output=exc.output) from None
         if returncode == 0:

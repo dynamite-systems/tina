@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -511,7 +512,11 @@ def assert_reaped(pid_file: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "body"),
     [
-        ("continuous output", "while True:\n    print('still working', flush=True)\n"),
+        (
+            "continuous output",
+            "end = time.time() + 30\n"
+            "while time.time() < end:\n    print('still working', flush=True)\n",
+        ),
         ("no output", "time.sleep(30)\n"),
         ("a partial line", "sys.stdout.write('half a line'); sys.stdout.flush(); time.sleep(30)\n"),
     ],
@@ -566,6 +571,37 @@ def test_the_deadline_covers_the_whole_retry_sequence(tmp_path: Path) -> None:
     assert time.monotonic() - started < 10
     assert "timed out after 1s" in result.report.details
     assert 0 < len(waits) < 1000
+
+
+def test_an_attempt_is_not_started_once_a_wait_oversleeps_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = script(tmp_path, "print('overloaded_error'); raise SystemExit(1)")
+    started: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def counting_popen(command: list[str], **kwargs: Any) -> Any:
+        started.append(command)
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", counting_popen)
+
+    result = harness.run(
+        retrying(
+            sys.executable,
+            str(fake),
+            "{prompt_file}",
+            "{outcome_dir}",
+            rules=[{"markers": ["overloaded_error"], "waits": [0.1, 0.1]}],
+        ),
+        "go",
+        tmp_path / "run",
+        timeout=1.0,
+        sleep=lambda seconds: time.sleep(1.5),
+    )
+
+    assert "timed out after 1s" in result.report.details
+    assert len(started) == 1
 
 
 def test_a_retry_wait_past_the_deadline_is_not_slept(tmp_path: Path) -> None:
