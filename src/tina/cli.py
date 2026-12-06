@@ -450,13 +450,13 @@ def dispatch_tracks(
     pacer = _Pacer(pacing)
     given = sources or {}
 
-    def one(name: str, cancelled: threading.Event) -> None:
+    def one(name: str, expired: Callable[[], bool]) -> None:
         dispatch_track(
             config,
             name,
             limit,
             source=given.get(name),
-            executor=_Cancellable(config, executor, cancelled),
+            executor=_Cancellable(config, executor, expired),
             dry_run=dry_run,
             governor=governor,
             policy=policy,
@@ -472,26 +472,25 @@ def dispatch_tracks(
 
 def _isolated(
     names: list[str],
-    work: Callable[[str, threading.Event], None],
+    work: Callable[[str, Callable[[], bool]], None],
     concurrency: int,
     deadline: float,
 ) -> set[str]:
-    """Run `work(name, cancelled)` per name, at most `concurrency` at once, each
+    """Run `work(name, expired)` per name, at most `concurrency` at once, each
     bounded by `deadline` seconds. Returns the names that raised or overran.
 
     The threads are daemons, so a track stuck past its deadline cannot hold
-    the process open after every other track is done. Its `cancelled` event is
-    set when the deadline passes.
+    the process open after every other track is done. `expired()` turns true
+    once the track's deadline has passed.
     """
     done: queue.Queue[tuple[str, Exception | None]] = queue.Queue()
     pending = deque(names)
     running: dict[str, float] = {}
-    cancels: dict[str, threading.Event] = {}
     failed: set[str] = set()
 
-    def target(name: str) -> None:
+    def target(name: str, due: float) -> None:
         try:
-            work(name, cancels[name])
+            work(name, lambda: time.monotonic() >= due)
         except Exception as exc:
             done.put((name, exc))
         else:
@@ -501,9 +500,8 @@ def _isolated(
         while pending and len(running) < max(concurrency, 1):
             name = pending.popleft()
             running[name] = time.monotonic() + deadline
-            cancels[name] = threading.Event()
             threading.Thread(
-                target=target, args=(name,), name=f"dispatch-{name}", daemon=True
+                target=target, args=(name, running[name]), name=f"dispatch-{name}", daemon=True
             ).start()
         try:
             name, exc = done.get(timeout=max(0.0, min(running.values()) - time.monotonic()))
@@ -511,7 +509,6 @@ def _isolated(
             now = time.monotonic()
             for name, due in list(running.items()):
                 if due <= now:
-                    cancels[name].set()
                     del running[name]
                     failed.add(name)
                     _track_failed(
@@ -546,10 +543,10 @@ class _Cancellable:
     once the track's deadline has passed, and builds the configured executor
     only on first use, so a dry run never constructs one."""
 
-    def __init__(self, config: Config, executor: Executor | None, cancelled: threading.Event):
+    def __init__(self, config: Config, executor: Executor | None, expired: Callable[[], bool]):
         self._config = config
         self._executor = executor
-        self._cancelled = cancelled
+        self._expired = expired
 
     def _real(self) -> Executor:
         if self._executor is None:
@@ -557,7 +554,7 @@ class _Cancellable:
         return self._executor
 
     def enqueue(self, track: str, item_id: str | None = None) -> None:
-        if self._cancelled.is_set():
+        if self._expired():
             raise TinaError(f"track {track!r} passed its deadline; not enqueueing")
         self._real().enqueue(track, item_id)
 

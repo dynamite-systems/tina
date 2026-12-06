@@ -25,6 +25,7 @@ import tina
 from tina import cli, config, control, executors, harness, log, sources, verify
 from tina.config import Config, TrackConfig
 from tina.credentials import CredentialError
+from tina.errors import TinaError
 from tina.models import OutcomeReport, OutcomeStatus, WorkItem
 from tina.sources.base import ClaimPrognosis, Matches, Source
 from tina.sources.github import GitHubSource
@@ -3497,6 +3498,18 @@ def test_dispatch_paces_the_query_by_source(project: Path) -> None:
     )
 
     assert paced == ["jira"]
+
+
+def test_a_track_past_its_deadline_enqueues_nothing_even_before_it_is_noticed(
+    project: Path,
+) -> None:
+    executor = FakeExecutor()
+    late = cli._Cancellable(config.load(project), executor, lambda: True)
+
+    with pytest.raises(TinaError, match="passed its deadline"):
+        late.enqueue("vul", "VUL-1")
+
+    assert executor.enqueued == []
 
 
 def test_the_pacer_spaces_calls_to_one_source() -> None:
