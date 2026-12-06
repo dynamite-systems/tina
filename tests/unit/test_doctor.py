@@ -133,7 +133,7 @@ def test_a_truncated_query_count_is_reported_as_a_floor(tmp_path: Path) -> None:
     """The adapter stopped paging at its ceiling; the count is "at least", not exact."""
     source = FakeSource(matched=3, truncated=True)
 
-    checks = by_name(diagnose(project(tmp_path), build_source=lambda track: source))
+    checks = by_name(diagnose(project(tmp_path), build_source=lambda track, **kw: source))
 
     assert checks["[vul] query"].detail == "3+ item(s) match now"
 

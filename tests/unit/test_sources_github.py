@@ -112,6 +112,29 @@ def test_query_stops_at_the_search_api_ceiling_and_says_so() -> None:
     assert is_truncated(items) is True
 
 
+def test_an_incomplete_search_is_a_floor() -> None:
+    """GitHub marks a search that timed out; its count is not exact."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"total_count": 0, "incomplete_results": True, "items": []})
+
+    assert is_truncated(source(handler).query("repo:acme/api is:open")) is True
+
+
+def test_an_item_that_shifts_onto_the_next_page_is_counted_once() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("page") == "1":
+            link = '<https://api.github.com/search/issues?page=2>; rel="next"'
+            return httpx.Response(
+                200, headers={"Link": link}, json={"total_count": 3, "items": [issue(1), issue(2)]}
+            )
+        return httpx.Response(200, json={"total_count": 3, "items": [issue(2), issue(3)]})
+
+    items = source(handler).query("repo:acme/api is:open")
+
+    assert [item.id for item in items] == ["acme/api#1", "acme/api#2", "acme/api#3"]
+
+
 def test_claim_succeeds_when_bot_is_sole_assignee(item: WorkItem) -> None:
     calls: list[tuple[str, str]] = []
 

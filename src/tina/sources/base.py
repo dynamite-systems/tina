@@ -54,6 +54,18 @@ class Matches(list[WorkItem]):
         self.truncated = truncated
 
 
+def unique(items: Iterable[WorkItem]) -> list[WorkItem]:
+    """The first item for each id, in order. A result can shift between pages,
+    so a paged search may return the same item twice."""
+    seen: set[str] = set()
+    kept = []
+    for item in items:
+        if item.id not in seen:
+            seen.add(item.id)
+            kept.append(item)
+    return kept
+
+
 def is_truncated(items: list[WorkItem]) -> bool:
     """Whether a search result stopped short. A plain list never did."""
     return getattr(items, "truncated", False)

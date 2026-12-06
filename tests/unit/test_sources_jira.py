@@ -95,6 +95,45 @@ def test_query_follows_the_next_page_token() -> None:
     assert is_truncated(items) is False
 
 
+def test_a_token_without_is_last_is_followed() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "nextPageToken" not in json.loads(request.content):
+            return httpx.Response(200, json={"issues": [issue("VUL-1")], "nextPageToken": "t2"})
+        return httpx.Response(200, json={"issues": [issue("VUL-2")], "isLast": True})
+
+    items = source(handler).query("project = VUL")
+
+    assert [item.id for item in items] == ["VUL-1", "VUL-2"]
+    assert is_truncated(items) is False
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        {"issues": [], "isLast": False, "nextPageToken": "t2"},
+        {"issues": [issue("VUL-2")], "isLast": False, "nextPageToken": "t2"},
+        {"issues": [issue("VUL-2")], "isLast": False},
+    ],
+)
+def test_a_page_that_cannot_continue_stops_and_says_so(page: dict[str, Any]) -> None:
+    """An empty page, a repeated token, or no token on a page that is not last
+    ends the paging instead of looping, and the count is a floor."""
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(len(calls))
+        if "nextPageToken" not in json.loads(request.content):
+            return httpx.Response(
+                200, json={"issues": [issue("VUL-1")], "isLast": False, "nextPageToken": "t2"}
+            )
+        return httpx.Response(200, json=page)
+
+    items = source(handler).query("project = VUL")
+
+    assert len(calls) == 2
+    assert is_truncated(items) is True
+
+
 def test_query_stops_at_the_ceiling_and_says_so() -> None:
     """A backlog that never ends is bounded, and the count reports a floor."""
     calls: list[int] = []

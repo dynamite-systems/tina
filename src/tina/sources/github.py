@@ -30,6 +30,7 @@ from tina.sources.base import (
     parse_payload,
     require_env,
     send_with_retry,
+    unique,
 )
 
 log = get_logger(__name__)
@@ -106,6 +107,7 @@ class Issue(BaseModel):
 
 class SearchResult(BaseModel):
     total_count: int = 0
+    incomplete_results: bool = False
     items: list[Issue] = Field(default_factory=list)
 
 
@@ -175,10 +177,12 @@ class GitHubSource:
         """Page through the search while GitHub links a next page.
 
         Search serves at most `MAX_RESULTS` for any query, so that is where
-        paging stops; a next link or a larger `total_count` still standing
-        then marks the result truncated.
+        paging stops; a next link or a larger `total_count` still standing,
+        or a page GitHub marks `incomplete_results`, then marks the result
+        truncated.
         """
         items: list[WorkItem] = []
+        incomplete = False
         params = SearchParams(q=q)
         while True:
             response = self._request("GET", SEARCH_PATH, params=params.model_dump())
@@ -186,11 +190,15 @@ class GitHubSource:
             for issue in result.items:
                 self._check_repository(issue)
             items.extend(self._to_item(issue) for issue in result.items)
+            incomplete = incomplete or result.incomplete_results
             more = "next" in response.links and bool(result.items)
             if not more or len(items) >= MAX_RESULTS:
                 break
             params.page += 1
-        truncated = more or len(items) > MAX_RESULTS or result.total_count > len(items)
+        items = unique(items)
+        truncated = (
+            incomplete or more or len(items) > MAX_RESULTS or result.total_count > len(items)
+        )
         return Matches(items[:MAX_RESULTS], truncated=truncated)
 
     def get(self, item_id: str) -> WorkItem:

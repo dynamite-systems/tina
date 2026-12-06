@@ -29,6 +29,7 @@ from tina.sources.base import (
     parse_payload,
     require_env,
     send_with_retry,
+    unique,
 )
 
 log = get_logger(__name__)
@@ -105,9 +106,8 @@ class Issue(BaseModel):
 
 class SearchResult(BaseModel):
     issues: list[Issue] = Field(default_factory=list)
-    #: Absent on a response that does not page; only an explicit `false`
-    #: together with a token means there is more.
-    is_last: bool = Field(default=True, alias="isLast")
+    #: Absent, with no token, on a response that does not page.
+    is_last: bool | None = Field(default=None, alias="isLast")
     next_page_token: str | None = Field(default=None, alias="nextPageToken")
 
 
@@ -208,8 +208,10 @@ class JiraSource:
     def query(self, q: str) -> list[WorkItem]:
         """Page through the search by `nextPageToken` until `isLast`.
 
-        Bounded at `MAX_RESULTS`, the same ceiling as GitHub; a page still
-        pending then marks the result truncated.
+        Bounded at `MAX_RESULTS`, the same ceiling as GitHub. A token is
+        followed unless the page says it is the last; an empty page or a
+        repeated token stops the paging. A page still pending then marks the
+        result truncated.
         """
         items: list[WorkItem] = []
         request = SearchRequest(jql=q)
@@ -218,11 +220,14 @@ class JiraSource:
             response = self._request("POST", SEARCH_PATH, json=body)
             result = parse_payload(SearchResult, response, "jira", SEARCH_PATH)
             items.extend(self._to_item(issue) for issue in result.issues)
-            more = not result.is_last and bool(result.next_page_token)
-            if not more or len(items) >= MAX_RESULTS:
+            token = result.next_page_token
+            pending = result.is_last is False or (bool(token) and result.is_last is None)
+            more = pending and bool(token) and bool(result.issues)
+            if not more or token == request.next_page_token or len(items) >= MAX_RESULTS:
                 break
-            request.next_page_token = result.next_page_token
-        truncated = more or len(items) > MAX_RESULTS
+            request.next_page_token = token
+        items = unique(items)
+        truncated = pending or len(items) > MAX_RESULTS
         return Matches(items[:MAX_RESULTS], truncated=truncated)
 
     def get(self, item_id: str) -> WorkItem:
