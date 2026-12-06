@@ -1617,7 +1617,13 @@ claim = "none"
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append((request.method, request.url.path))
-        issue = {"number": 7, "title": "t", "state": "open", "milestone": milestone}
+        issue = {
+            "number": 7,
+            "title": "t",
+            "state": "open",
+            "milestone": milestone,
+            "repository_url": "https://api.github.com/repos/acme/api",
+        }
         if request.url.path == "/search/issues":
             return httpx.Response(200, json={"items": [issue]})
         return httpx.Response(200, json=issue)
