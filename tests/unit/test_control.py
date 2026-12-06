@@ -178,6 +178,19 @@ def test_a_deliberate_paused_zero_is_not_a_failure(
     assert policy.problem is None
 
 
+def test_a_fail_closed_problem_names_fields_without_their_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Doctor prints the problem, so it must not echo the file's values."""
+    text = 'paused = "sekrit-1"\npasued = true\n[deploy]\napi_token = "sekrit-2"\n'
+    monkeypatch.setenv("TINA_CONTROL", str(write(tmp_path, text)))
+
+    problem = control.load().problem
+
+    assert problem is not None and "paused" in problem
+    assert "sekrit" not in problem
+
+
 def test_defaults_and_an_absent_file_carry_no_problem(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -175,7 +175,7 @@ def test_an_unreadable_control_file_reads_as_failing_closed(
     """A directory raises on read: a broken mount, not a policy."""
     monkeypatch.setenv("TINA_CONTROL", str(tmp_path))
 
-    checks = by_name(diagnose(project(tmp_path), build_source=lambda track: FakeSource()))
+    checks = by_name(diagnose(project(tmp_path), build_source=lambda track, **kw: FakeSource()))
 
     assert not checks["control policy"].ok
     assert "failing closed" in checks["control policy"].detail
@@ -196,7 +196,7 @@ def test_a_deliberate_pause_or_zero_throttle_is_valid(
     """A paused-zero policy is a valid operator choice, not a fail-closed error."""
     monkeypatch.setenv("TINA_CONTROL_INLINE", policy)
 
-    checks = by_name(diagnose(project(tmp_path), build_source=lambda track: FakeSource()))
+    checks = by_name(diagnose(project(tmp_path), build_source=lambda track, **kw: FakeSource()))
 
     assert checks["control policy"].ok
     assert checks["control policy"].detail == f"TINA_CONTROL_INLINE: {detail}"

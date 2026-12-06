@@ -131,8 +131,16 @@ def _read(path: Path, origin: str) -> LoadedPolicy:
 def _parse(text: str, origin: str) -> LoadedPolicy:
     try:
         policy = Policy(**tomllib.loads(text))
-    except (tomllib.TOMLDecodeError, ValidationError) as exc:
+    except tomllib.TOMLDecodeError as exc:
         return _fail_closed(origin, str(exc))
+    except ValidationError as exc:
+        return _fail_closed(
+            origin,
+            "; ".join(
+                f"{'.'.join(str(p) for p in err['loc']) or 'policy'}: {err['msg']}"
+                for err in exc.errors()
+            ),
+        )
     return LoadedPolicy(
         paused=policy.paused,
         max_concurrency=_clamp(policy.max_concurrency),
