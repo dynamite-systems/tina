@@ -113,8 +113,16 @@ _JIRA_PROJECT = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _JIRA_FIELD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-\[\]\.]*$")
 _JIRA_VALUE = re.compile(r"^[A-Za-z0-9 _\-'&.:/]+$")
 _GITHUB_REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
-_GITHUB_LABEL = re.compile(r'^[^"\s][^"]*$')
-_JIRA_LABEL = re.compile(r'^[^"\s]+$')
+# Quoted values (status, labels) refuse the quote, the backslash that escapes
+# it, and control characters; spaces and other punctuation are legitimate.
+_GITHUB_LABEL = re.compile(r'^[^"\\\s\x00-\x1f\x7f-\x9f][^"\\\x00-\x1f\x7f-\x9f]*$')
+_JIRA_STATUS = _GITHUB_LABEL
+_JIRA_LABEL = re.compile(r'^[^"\\\s\x00-\x1f\x7f-\x9f]+$')
+
+_GITHUB_LABEL_RULE = (
+    "may not contain quotes, backslashes, or control characters, or start with whitespace"
+)
+_JIRA_LABEL_RULE = "no whitespace, quotes, backslashes, or control characters"
 
 
 class ConfigError(TinaError, ValueError):
@@ -346,6 +354,16 @@ class TrackConfig(BaseModel):
             raise ValueError(f"project {value!r} must be a Jira project key (letters, digits, _)")
         return value
 
+    @field_validator("status")
+    @classmethod
+    def _check_status(cls, value: str | None) -> str | None:
+        if value is not None and not _JIRA_STATUS.fullmatch(value):
+            raise ValueError(
+                f"status {value!r} may not contain quotes, backslashes, or control characters,"
+                " or start with whitespace"
+            )
+        return value
+
     @field_validator("filters")
     @classmethod
     def _check_filters(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -374,7 +392,7 @@ class TrackConfig(BaseModel):
     def _check_labels(cls, value: list[str]) -> list[str]:
         for label in value:
             if not _GITHUB_LABEL.fullmatch(label):
-                raise ValueError(f"label {label!r} may not contain quotes or start with whitespace")
+                raise ValueError(f"label {label!r} {_GITHUB_LABEL_RULE}")
         return value
 
     @model_validator(mode="after")
@@ -398,9 +416,7 @@ class TrackConfig(BaseModel):
     @classmethod
     def _check_handoff_label(cls, value: str | None) -> str | None:
         if value is not None and not _JIRA_LABEL.fullmatch(value):
-            raise ValueError(
-                f"handoff_label {value!r} must be one Jira label: no whitespace or quotes"
-            )
+            raise ValueError(f"handoff_label {value!r} must be one Jira label: {_JIRA_LABEL_RULE}")
         return value
 
     @field_validator("env")
@@ -680,6 +696,16 @@ def _check_source_keys(
             f"{where}: options only applies to a connector; source {track.source!r} is built in",
             fix=f"Add a [sources.{track.source}] table with a command, or move the keys up.",
         )
+    for key in ("blocked_label", "claim_label"):
+        label = getattr(track, key)
+        if label is None:
+            continue
+        if track.source == "jira" and not _JIRA_LABEL.fullmatch(label):
+            raise ConfigError(
+                f"{where}: {key} {label!r} must be one Jira label: {_JIRA_LABEL_RULE}"
+            )
+        if track.source == "github" and not _GITHUB_LABEL.fullmatch(label):
+            raise ConfigError(f"{where}: {key} {label!r} {_GITHUB_LABEL_RULE}")
     if track.source == "jira":
         stray = sorted(set(_GITHUB_QUERY_KEYS) & given)
         if stray:
