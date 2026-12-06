@@ -995,6 +995,30 @@ def test_a_retry_rule_needs_markers_and_waits(tmp_path: Path) -> None:
         config.load(write(tmp_path, text))
 
 
+@pytest.mark.parametrize("wait", ["-1", "nan", "inf", "-inf", "true", '"10"'])
+def test_a_retry_wait_must_be_a_finite_nonnegative_number(tmp_path: Path, wait: str) -> None:
+    """A wait that time.sleep cannot take fails at load, not after the marker
+    matches mid-run."""
+    text = MINIMAL.replace(
+        'command = ["pi", "--prompt-file", "{prompt_file}"]',
+        'command = ["pi", "--prompt-file", "{prompt_file}"]\n'
+        f'retry = [{{ markers = ["RESOURCE_EXHAUSTED"], waits = [1, {wait}] }}]',
+    )
+
+    with pytest.raises(config.ConfigError, match=r"\[harnesses\.pi\].*retry\.0\.waits\.1"):
+        config.load(write(tmp_path, text))
+
+
+def test_zero_and_fractional_retry_waits_are_kept(tmp_path: Path) -> None:
+    text = MINIMAL.replace(
+        'command = ["pi", "--prompt-file", "{prompt_file}"]',
+        'command = ["pi", "--prompt-file", "{prompt_file}"]\n'
+        'retry = [{ markers = ["RESOURCE_EXHAUSTED"], waits = [0, 0.5, 30] }]',
+    )
+
+    assert config.load(write(tmp_path, text)).harness_config().retry[0].waits == [0.0, 0.5, 30.0]
+
+
 # --- overrides for library callers -----------------------------------------------
 
 
