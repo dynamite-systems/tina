@@ -552,7 +552,13 @@ def test_dispatch_reaches_past_a_first_page_that_is_all_in_flight(
         return httpx.Response(
             200,
             headers=headers if page == 1 else {},
-            json={"total_count": 200, "items": [{"number": n} for n in numbers]},
+            json={
+                "total_count": 200,
+                "items": [
+                    {"number": n, "repository_url": "https://api.github.com/repos/acme/api"}
+                    for n in numbers
+                ],
+            },
         )
 
     source = sources.GitHubSource(
@@ -2691,6 +2697,19 @@ def test_status_reports_a_truncated_count_as_a_floor(
     assert "  unclaimed: 2+" in plain(result.stderr)
     assert "  in flight: 1" in plain(result.stderr)
     assert last_record(result.stdout)["truncated"] is True
+
+
+def test_a_dry_run_reports_a_truncated_count_as_a_floor(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wire(monkeypatch, FakeSource(Matches(items("VUL-1", "VUL-2"), truncated=True)))
+
+    result = runner.invoke(
+        cli.app, ["dispatch", "--track", "vul", "--config", str(project), "--dry-run"]
+    )
+
+    assert result.exit_code == 0
+    assert "2+ items matched" in plain(result.stderr)
 
 
 def test_status_never_claims(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:

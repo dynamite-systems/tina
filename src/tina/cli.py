@@ -622,7 +622,7 @@ def _preview(
             "would enqueue",
             extra=_item_fields(track.name, item, config.executor) | {"dry_run": True},
         )
-    output.dry_run_footer(f"{len(items)} items matched (limit {effective}).")
+    output.dry_run_footer(f"{count_label(items)} items matched (limit {effective}).")
 
 
 def status_track(config: Config, track_name: str, source: Source | None = None) -> None:
