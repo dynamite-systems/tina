@@ -51,6 +51,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "TINA_HARNESS_TIMEOUT",
         "TINA_TRACKS_DIR",
         "TINA_ARTIFACTS_DIR",
+        "TINA_OUTCOME_PATH",
         "TINA_CONTROL",
         "TINA_CONTROL_INLINE",
         "CLOUD_RUN_EXECUTION",
