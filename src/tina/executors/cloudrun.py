@@ -188,14 +188,19 @@ def _api_errors(operation: str, job: str, project: str) -> Iterator[None]:
     surfaces as itself. Retries happen inside, so this sees only the error
     that stands once they are spent.
     """
-    api_error, auth_error = _google_errors()
+    api_error, auth_error, no_credentials = _google_errors()
     try:
         yield
-    except auth_error as exc:
+    except no_credentials as exc:
         raise ExecutorError(
             f"cloud run could not {operation} for {job}: no usable credentials",
             cause=str(exc),
             fix="Provide Application Default Credentials to the dispatcher.",
+        ) from exc
+    except auth_error as exc:
+        raise ExecutorError(
+            f"cloud run could not {operation} for {job}: authentication failed",
+            cause=str(exc),
         ) from exc
     except api_error as exc:
         raise ExecutorError(
@@ -205,23 +210,26 @@ def _api_errors(operation: str, job: str, project: str) -> Iterator[None]:
         ) from exc
 
 
-def _google_errors() -> tuple[type[Exception], type[Exception]]:
-    """The API and authentication exception bases from the optional extra."""
+def _google_errors() -> tuple[type[Exception], type[Exception], type[Exception]]:
+    """The API and authentication exception bases from the optional extra, and
+    the one authentication error that means no credentials were found."""
     try:
         # only present with the `cloudrun` extra
         from google.api_core.exceptions import GoogleAPIError
-        from google.auth.exceptions import GoogleAuthError
+        from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
     except ImportError as exc:  # pragma: no cover - exercised only without the extra
         raise ExecutorError(
             "the cloudrun executor needs google-cloud-run", fix=INSTALL_HINT
         ) from exc
-    return GoogleAPIError, GoogleAuthError
+    return GoogleAPIError, GoogleAuthError, DefaultCredentialsError
 
 
 def _fix_for(exc: Exception, project: str) -> str:
     """The one action that usually resolves this API failure, or nothing."""
     code = getattr(exc, "code", None)
-    if code in (401, 403):
+    if code == 401:
+        return "Check the dispatcher's credentials; the Cloud Run API did not accept them."
+    if code == 403:
         return (
             "Grant the dispatcher's service account permission to run and list "
             f"Cloud Run jobs in project {project!r} (for example roles/run.developer)."

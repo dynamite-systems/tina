@@ -338,6 +338,64 @@ def test_a_failed_execution_listing_surfaces_as_an_executor_error() -> None:
     assert "run.executions.list" in raised.value.cause
 
 
+def test_a_failure_on_a_later_page_of_executions_is_an_executor_error() -> None:
+    def pages() -> Iterator[Any]:
+        yield FakeExecution(worker_args("vul", "VUL-1"))
+        raise api_exceptions.ServiceUnavailable("UNAVAILABLE")
+
+    class PagingExecutionsClient:
+        def list_executions(self, parent: str) -> Iterator[Any]:
+            return pages()
+
+    executor = CloudRunExecutor(
+        CloudRunOptions(project="p", region="r", job="j"),
+        executions_client=PagingExecutionsClient(),
+    )
+
+    with pytest.raises(ExecutorError, match="list executions"):
+        executor.running("vul")
+
+
+@pytest.mark.parametrize(
+    ("error", "hint"),
+    [
+        (api_exceptions.Unauthenticated("Request had invalid credentials"), "Check the"),
+        (api_exceptions.PermissionDenied("Permission 'run.jobs.runWithOverrides' denied"), "Grant"),
+    ],
+    ids=["401", "403"],
+)
+def test_a_rejected_call_gets_the_hint_its_status_calls_for(error: Exception, hint: str) -> None:
+    class RejectingJobsClient(FakeJobsClient):
+        def run_job(self, request: Any) -> None:
+            raise error
+
+    executor = CloudRunExecutor(
+        CloudRunOptions(project="p", region="r", job="j"), client=RejectingJobsClient()
+    )
+
+    with pytest.raises(ExecutorError) as raised:
+        executor.enqueue("vul", "VUL-1")
+
+    assert raised.value.fix.startswith(hint)
+
+
+def test_a_token_refresh_failure_is_not_reported_as_missing_credentials() -> None:
+    class RefreshFailingJobsClient(FakeJobsClient):
+        def run_job(self, request: Any) -> None:
+            raise auth_exceptions.TransportError("token endpoint unreachable")
+
+    executor = CloudRunExecutor(
+        CloudRunOptions(project="p", region="r", job="j"), client=RefreshFailingJobsClient()
+    )
+
+    with pytest.raises(ExecutorError) as raised:
+        executor.enqueue("vul", "VUL-1")
+
+    assert "authentication failed" in str(raised.value)
+    assert "token endpoint unreachable" in raised.value.cause
+    assert "Application Default Credentials" not in raised.value.fix
+
+
 def test_a_programming_error_is_not_disguised_as_an_api_failure() -> None:
     class BrokenJobsClient(FakeJobsClient):
         def run_job(self, request: Any) -> None:
