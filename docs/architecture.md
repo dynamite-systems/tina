@@ -771,7 +771,7 @@ It triggers on *effective* status: `failed`, `needs_human`, and `resolved`
 that failed verification. Clean outcomes write nothing.
 
 A worker that claimed an item and then fails itself — the outcome file cannot
-be decoded, a verification token helper fails — has no outcome to record. It
+be decoded, a custom verifier raises — has no outcome to record. It
 logs a `run error` record instead (track, item, the stage that failed, the
 error, and the agent's report as written, if there is one, with `verified`
 unset), applies the same `on_failure` policy, and exits nonzero: a Tina
