@@ -2531,7 +2531,9 @@ def test_status_refuses_the_in_flight_count_of_a_claim_transition_track(
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     real_build = sources.build
-    monkeypatch.setattr(sources, "build", lambda track, _client=None: real_build(track, client))
+    monkeypatch.setattr(
+        sources, "build", lambda track, _client=None, **kw: real_build(track, client, **kw)
+    )
     monkeypatch.setenv("JIRA_BASE_URL", "https://acme.atlassian.net")
     monkeypatch.setenv("JIRA_BOT_ACCOUNT_ID", "bot-account-id")
 
