@@ -489,7 +489,15 @@ def test_relayed_output_lands_on_stderr(tmp_path: Path, capfd: pytest.CaptureFix
 def test_a_loaded_zero_wait_reaches_the_real_sleep(tmp_path: Path) -> None:
     """A ladder loaded from TOML retries through time.sleep; zero is a valid
     wait, and a wait sleep rejects never gets this far (see test_config)."""
-    fake = script(tmp_path, "print('RESOURCE_EXHAUSTED'); raise SystemExit(3)")
+    counter = tmp_path / "attempts"
+    fake = script(
+        tmp_path,
+        "import pathlib\n"
+        f"counter = pathlib.Path({str(counter)!r})\n"
+        "counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))\n"
+        "print('RESOURCE_EXHAUSTED')\n"
+        "raise SystemExit(3)\n",
+    )
     command = json.dumps([sys.executable, str(fake), "{prompt_file}", "{outcome_dir}"])
     path = tmp_path / "tina.toml"
     path.write_text(
@@ -504,6 +512,7 @@ def test_a_loaded_zero_wait_reaches_the_real_sleep(tmp_path: Path) -> None:
 
     assert result.exit_code == 3
     assert result.report.outcome is OutcomeStatus.FAILED
+    assert counter.read_text() == "3", "the first run plus one retry per wait"
 
 
 # --- the deadline while relaying ----------------------------------------------

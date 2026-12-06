@@ -995,7 +995,7 @@ def test_a_retry_rule_needs_markers_and_waits(tmp_path: Path) -> None:
         config.load(write(tmp_path, text))
 
 
-@pytest.mark.parametrize("wait", ["-1", "nan", "inf", "-inf"])
+@pytest.mark.parametrize("wait", ["-1", "nan", "inf", "-inf", "true", '"10"'])
 def test_a_retry_wait_must_be_a_finite_nonnegative_number(tmp_path: Path, wait: str) -> None:
     """A wait that time.sleep cannot take fails at load, not after the marker
     matches mid-run."""

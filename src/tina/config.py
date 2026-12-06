@@ -203,7 +203,9 @@ class HarnessRetry(BaseModel):
     markers: list[str] = Field(min_length=1)
     # Each wait goes to time.sleep: a negative, NaN, or infinite one would only
     # fail (or hang) after the marker matched, so it is rejected at load.
-    waits: list[Annotated[float, Field(ge=0, allow_inf_nan=False)]] = Field(min_length=1)
+    waits: list[Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)]] = Field(
+        min_length=1
+    )
     reason: str = ""
 
     def matches(self, text: str) -> bool:
