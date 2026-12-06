@@ -499,6 +499,30 @@ def test_dispatch_enqueues_up_to_the_limit(project: Path) -> None:
     assert source.claims == [], "the dispatcher never claims — workers do"
 
 
+def test_dispatch_fails_when_a_local_worker_exits_nonzero(
+    project: Path, records: io.StringIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker that died is not reported as enqueued, and dispatch stops there."""
+    spawned: list[list[str]] = []
+    real_run = subprocess.run
+
+    def worker_exits_17(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        spawned.append(command)
+        return real_run([sys.executable, "-c", "raise SystemExit(17)"], **kwargs)
+
+    monkeypatch.setattr(executors.local.subprocess, "run", worker_exits_17)
+    source = FakeSource(items("VUL-1", "VUL-2"))
+    executor = executors.LocalExecutor(project / "tina.toml")
+
+    with pytest.raises(executors.ExecutorError, match="item VUL-1 exited with code 17"):
+        cli.dispatch_track(config.load(project), "vul", 2, source=source, executor=executor)
+
+    messages = [line["message"] for line in json_lines(records.getvalue())]
+    assert "worker finished" in messages
+    assert "enqueued" not in messages
+    assert len(spawned) == 1
+
+
 def test_dispatch_with_no_matches_enqueues_nothing(project: Path) -> None:
     executor = FakeExecutor()
 
@@ -2957,6 +2981,32 @@ class FakeGovernor:
 
     def record(self, track: str, **facts: int) -> None:
         self.recorded.append({"track": track, **facts})
+
+
+def test_a_governor_hears_of_the_workers_launched_before_one_failed(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed local worker ends the cycle, but the governor still learns what it did."""
+    exits = iter([0, 17])
+    real_run = subprocess.run
+
+    def worker(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        return real_run([sys.executable, "-c", f"raise SystemExit({next(exits)})"], **kwargs)
+
+    monkeypatch.setattr(executors.local.subprocess, "run", worker)
+    governor = FakeGovernor(cap=None)
+
+    with pytest.raises(executors.ExecutorError, match="item VUL-2 exited with code 17"):
+        cli.dispatch_track(
+            config.load(project),
+            "vul",
+            3,
+            source=FakeSource(items("VUL-1", "VUL-2", "VUL-3")),
+            executor=executors.LocalExecutor(project / "tina.toml"),
+            governor=governor,
+        )
+
+    assert [facts["launched"] for facts in governor.recorded] == [1]
 
 
 def test_a_governor_lowers_the_cap_and_learns_what_happened(

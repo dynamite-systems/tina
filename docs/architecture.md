@@ -513,7 +513,11 @@ knows which of them are still running.
 `running(track)` reports the track's workers still in flight, one item id per
 worker, with the stable `sweep` marker standing in for an item-less one — the
 count the dispatch budget subtracts (§5). `local` returns an empty list
-honestly: its workers finish inside `enqueue`. `cloudrun` lists the job's
+honestly: its workers finish inside `enqueue`. For the same reason `local`
+enqueue means completion: a worker that exits nonzero or dies on a signal is a
+failure of Tina or the worker, so `enqueue` raises `ExecutorError` and dispatch
+exits 1 without logging the item as enqueued. An agent reporting `failed` still
+exits 0 and is not an error. `cloudrun` lists the job's
 executions newest first, keeps the ones with no completion time, and reads
 the item id back from the args overrides `enqueue` set; it stops after 200
 executions, because workers have finite timeouts and the deeper tail is all
