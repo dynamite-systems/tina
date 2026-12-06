@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.1.8](https://github.com/dynamite-systems/tina/compare/v0.1.7...v0.1.8) (2026-12-06)
+
+
+### Features
+
+* **connector:** the protocol as code, and tina-source-github through it ([#70](https://github.com/dynamite-systems/tina/issues/70)) ([a84b834](https://github.com/dynamite-systems/tina/commit/a84b834a26199c17b486d9a43dc101774b23fa66))
+* **dispatch:** dispatch several tracks in one call, with per-track isolation ([#151](https://github.com/dynamite-systems/tina/issues/151)) ([18fe2c2](https://github.com/dynamite-systems/tina/commit/18fe2c2f2499df5f94f59a4ae10078f8d068b1b6))
+
+
+### Bug Fixes
+
+* **config:** make the track table key authoritative over name ([#138](https://github.com/dynamite-systems/tina/issues/138)) ([2b4d908](https://github.com/dynamite-systems/tina/commit/2b4d9080f853dea0048ebed7152870478e851f5f))
+* **config:** reject negative and nonfinite harness retry waits at load ([#139](https://github.com/dynamite-systems/tina/issues/139)) ([9143013](https://github.com/dynamite-systems/tina/commit/9143013eab95c5d1abfc5c6fbe4103a0e06fcef7))
+* **config:** validate status and lifecycle labels before query interpolation ([#135](https://github.com/dynamite-systems/tina/issues/135)) ([f64efbe](https://github.com/dynamite-systems/tina/commit/f64efbe8b7f683e8c2f1ab13671667916cfe7a88))
+* **dispatch:** consult the governor on sweep tracks ([#127](https://github.com/dynamite-systems/tina/issues/127)) ([daad30b](https://github.com/dynamite-systems/tina/commit/daad30b0c463e37aefa26f292330bde8793b9f76))
+* **dispatch:** report the full matched count in dry runs ([#143](https://github.com/dynamite-systems/tina/issues/143)) ([db9201d](https://github.com/dynamite-systems/tina/commit/db9201d40d4272bae319d7fe6c9f853ed2ffcfb4))
+* **doctor:** carry fail-closed provenance instead of inferring it from paused-zero ([#144](https://github.com/dynamite-systems/tina/issues/144)) ([8694f3e](https://github.com/dynamite-systems/tina/commit/8694f3e7bb64e25dae7f92aa71510c80a18f3759))
+* **executors:** forward library path overrides to spawned workers ([#128](https://github.com/dynamite-systems/tina/issues/128)) ([6f15a24](https://github.com/dynamite-systems/tina/commit/6f15a249d093d1bba22a7d7f1ff57a129ccbb8b9)), closes [#84](https://github.com/dynamite-systems/tina/issues/84)
+* **executors:** wrap Cloud Run API failures in ExecutorError ([#129](https://github.com/dynamite-systems/tina/issues/129)) ([6a0f98a](https://github.com/dynamite-systems/tina/commit/6a0f98a2ce6a8d839174dde370dcce45c4a0d4a6))
+* **github:** invert a spaced claim label when building status queries ([#131](https://github.com/dynamite-systems/tina/issues/131)) ([6341e68](https://github.com/dynamite-systems/tina/commit/6341e683d7249706409b21d840a8ef31e0b56e73)), closes [#87](https://github.com/dynamite-systems/tina/issues/87)
+* **github:** keep an issue's repository in its identity ([#124](https://github.com/dynamite-systems/tina/issues/124)) ([0c6434f](https://github.com/dynamite-systems/tina/commit/0c6434f4da1fc67942139b12a3d36442fb074303))
+* **github:** keep credential-refresh failures inside best-effort write-back ([#134](https://github.com/dynamite-systems/tina/issues/134)) ([27543df](https://github.com/dynamite-systems/tina/commit/27543df8d3b1c996e10b25eacafd1e798d6883ab))
+* **github:** re-check milestones and reject unchecked eligibility predicates ([#132](https://github.com/dynamite-systems/tina/issues/132)) ([44aad99](https://github.com/dynamite-systems/tina/commit/44aad99ad8c4a9b6ba973930588f5ce503e7595c))
+* **harness:** enforce the timeout while relaying harness output ([#121](https://github.com/dynamite-systems/tina/issues/121)) ([b5d365e](https://github.com/dynamite-systems/tina/commit/b5d365e83671f007192f2146f8651a248baa689d))
+* **harness:** expose the outcome path to the agent as TINA_OUTCOME_PATH ([#117](https://github.com/dynamite-systems/tina/issues/117)) ([7f83161](https://github.com/dynamite-systems/tina/commit/7f831613b648fb35487be6ae124129295c5e948b))
+* **harness:** keep default harness output off Tina's JSON stdout ([#125](https://github.com/dynamite-systems/tina/issues/125)) ([6ea7ced](https://github.com/dynamite-systems/tina/commit/6ea7ced4aea3cd51a36ed96ed1d1049213eb3202)), closes [#80](https://github.com/dynamite-systems/tina/issues/80)
+* **jira:** hand back an assignment the claim overwrote ([#123](https://github.com/dynamite-systems/tina/issues/123)) ([1716550](https://github.com/dynamite-systems/tina/commit/17165505d061b96252c6d332a0c2544d91dce4f8))
+* **jira:** refuse the in-flight count on claim_transition tracks ([#141](https://github.com/dynamite-systems/tina/issues/141)) ([788c6cd](https://github.com/dynamite-systems/tina/commit/788c6cd9517c423afbb69c6ac728855b8a24047c))
+* **local:** surface nonzero worker exits as an executor failure ([#126](https://github.com/dynamite-systems/tina/issues/126)) ([f2b7fc1](https://github.com/dynamite-systems/tina/commit/f2b7fc1a6539a47d79f24129e27c432434d4d67a))
+* **query:** exclude Jira labels one clause each so status can invert the claim ([#130](https://github.com/dynamite-systems/tina/issues/130)) ([69eba41](https://github.com/dynamite-systems/tina/commit/69eba41e90652625be0a141c7af37f6802efd2bd)), closes [#86](https://github.com/dynamite-systems/tina/issues/86)
+* **run:** record and write back post-claim failures, preflight the skill ([#140](https://github.com/dynamite-systems/tina/issues/140)) ([9fdc797](https://github.com/dynamite-systems/tina/commit/9fdc79790c0d6745a33fb2485969981ad83ec0c3))
+* **sources:** follow search pagination and report truncated counts ([#133](https://github.com/dynamite-systems/tina/issues/133)) ([bbfe892](https://github.com/dynamite-systems/tina/commit/bbfe8923632ed7a8a62b7f19d56b28cb1d403ee9))
+* **validate:** don't treat URL paths as absolute filesystem references ([#145](https://github.com/dynamite-systems/tina/issues/145)) ([99c7d54](https://github.com/dynamite-systems/tina/commit/99c7d54e9c0a794a2f4c0161aa165499e4f1c73a))
+* **validate:** parse skill frontmatter as safe YAML ([#137](https://github.com/dynamite-systems/tina/issues/137)) ([26db8a1](https://github.com/dynamite-systems/tina/commit/26db8a143defd1484e719bf4477050c64b6ab91b))
+* **verify:** send credentials only to trusted HTTPS origins ([#122](https://github.com/dynamite-systems/tina/issues/122)) ([b697235](https://github.com/dynamite-systems/tina/commit/b69723541b4273fac1ee95b263fda271aeeca249)), closes [#77](https://github.com/dynamite-systems/tina/issues/77)
+* **verify:** translate GitHub Enterprise web links to API resources ([#136](https://github.com/dynamite-systems/tina/issues/136)) ([1b27f50](https://github.com/dynamite-systems/tina/commit/1b27f50aa1de93c59f92d4ba9eec68fdd7107ebd))
+* **verify:** treat a failed token refresh as a failed artifact check ([#142](https://github.com/dynamite-systems/tina/issues/142)) ([4fd2f9f](https://github.com/dynamite-systems/tina/commit/4fd2f9f9d93ad8b57346c5a30f3948bba09eb8dc))
+
+
+### Documentation
+
+* **adr:** connectors are processes; the contract is a protocol ([#69](https://github.com/dynamite-systems/tina/issues/69)) ([46f16fc](https://github.com/dynamite-systems/tina/commit/46f16fc60dfa8b79929fd4631a82fdd08421ece2))
+
 ## [0.1.7](https://github.com/dynamite-systems/tina/compare/v0.1.6...v0.1.7) (2026-11-20)
 
 
