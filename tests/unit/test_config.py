@@ -352,6 +352,35 @@ def test_unknown_key_in_a_track_fails_fast(tmp_path: Path) -> None:
         config.load(write(tmp_path, MINIMAL + '\njql = "project = VUL"\n'))
 
 
+def test_a_name_that_renames_the_track_fails_at_load(tmp_path: Path) -> None:
+    """The table key is the track's identity; `name` cannot replace it."""
+    with pytest.raises(config.ConfigError, match=r"\[vul\].*name 'renamed'"):
+        config.load(write(tmp_path, MINIMAL + '\nname = "renamed"\n'))
+
+
+def test_a_name_that_collides_with_another_track_fails_at_load(tmp_path: Path) -> None:
+    """Otherwise a worker dispatched for [vul] would be routed to [audit]."""
+    text = MINIMAL + '\nname = "audit"\n\n[audit]\nsource = "jira"\nquery = "project = AUD"\n'
+    with pytest.raises(config.ConfigError, match=r"\[vul\].*name 'audit'"):
+        config.load(write(tmp_path, text))
+
+
+def test_a_name_equal_to_the_table_key_is_accepted(tmp_path: Path) -> None:
+    cfg = config.load(write(tmp_path, MINIMAL + '\nname = "vul"\n'))
+
+    assert cfg.track("vul").name == "vul"
+
+
+def test_every_track_is_found_by_its_own_name(tmp_path: Path) -> None:
+    """Dispatch enqueues `track.name`; the worker looks it up with `config.track`."""
+    text = MINIMAL + '\n[audit]\nsource = "jira"\nquery = "project = AUD"\n'
+    cfg = config.load(write(tmp_path, text))
+
+    for key, track in cfg.tracks.items():
+        assert track.name == key
+        assert cfg.track(track.name) is track
+
+
 def test_github_track_requires_repo(tmp_path: Path) -> None:
     text = MINIMAL.replace('source = "jira"', 'source = "github"')
     with pytest.raises(config.ConfigError, match="requires repo"):
