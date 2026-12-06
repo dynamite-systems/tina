@@ -155,6 +155,50 @@ def test_undecodable_bytes_pause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert control.load().paused is True
 
 
+def test_a_fail_closed_pause_carries_its_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TINA_CONTROL", str(write(tmp_path, "paused = ")))
+
+    policy = control.load()
+
+    assert policy.paused is True and policy.max_concurrency == 0
+    assert policy.problem
+
+
+def test_a_deliberate_paused_zero_is_not_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same values an operator may write on purpose are not fail-closed."""
+    monkeypatch.setenv("TINA_CONTROL", str(write(tmp_path, "paused = true\nmax_concurrency = 0")))
+
+    policy = control.load()
+
+    assert policy.paused is True and policy.max_concurrency == 0
+    assert policy.problem is None
+
+
+def test_a_fail_closed_problem_names_fields_without_their_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Doctor prints the problem, so it must not echo the file's values."""
+    text = 'paused = "sekrit-1"\npasued = true\n[deploy]\napi_token = "sekrit-2"\n'
+    monkeypatch.setenv("TINA_CONTROL", str(write(tmp_path, text)))
+
+    problem = control.load().problem
+
+    assert problem is not None and "paused" in problem
+    assert "sekrit" not in problem
+
+
+def test_defaults_and_an_absent_file_carry_no_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert control.load().problem is None
+    monkeypatch.setenv("TINA_CONTROL", str(tmp_path / "missing.toml"))
+    assert control.load().problem is None
+
+
 # --- the clamp: the control file is untrusted input --------------------------
 
 

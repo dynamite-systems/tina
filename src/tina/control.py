@@ -72,6 +72,10 @@ class LoadedPolicy:
     # Tables the file carried that Tina does not define, verbatim — a
     # deployment's own gates, read by its own code.
     extra: Mapping[str, Any] = field(default_factory=dict)
+    # Why the loader failed closed, or None for a policy that loaded. Paused
+    # with zero concurrency is also a valid policy, so the values alone cannot
+    # say which this is.
+    problem: str | None = None
 
 
 DEFAULTS = LoadedPolicy(paused=False, max_concurrency=None, origin="defaults")
@@ -127,8 +131,16 @@ def _read(path: Path, origin: str) -> LoadedPolicy:
 def _parse(text: str, origin: str) -> LoadedPolicy:
     try:
         policy = Policy(**tomllib.loads(text))
-    except (tomllib.TOMLDecodeError, ValidationError) as exc:
+    except tomllib.TOMLDecodeError as exc:
         return _fail_closed(origin, str(exc))
+    except ValidationError as exc:
+        return _fail_closed(
+            origin,
+            "; ".join(
+                f"{'.'.join(str(p) for p in err['loc']) or 'policy'}: {err['msg']}"
+                for err in exc.errors()
+            ),
+        )
     return LoadedPolicy(
         paused=policy.paused,
         max_concurrency=_clamp(policy.max_concurrency),
@@ -142,7 +154,7 @@ def _fail_closed(origin: str, problem: str) -> LoadedPolicy:
         "control policy invalid; pausing dispatch",
         extra={"origin": origin, "problem": problem},
     )
-    return LoadedPolicy(paused=True, max_concurrency=0, origin=origin)
+    return LoadedPolicy(paused=True, max_concurrency=0, origin=origin, problem=problem)
 
 
 def _clamp(value: int | None) -> int | None:
