@@ -565,9 +565,11 @@ def claimed_label_jql(q: str, label: str) -> str:
     the bare `labels != "x"`, and the compound
     `(labels IS EMPTY OR labels != "x")` in either order — the compound is the
     correct exclusion, since JQL's `!=` does not match issues with no labels
-    at all. Both invert to `labels = "x"`.
+    at all. Both invert to `labels = "x"`. The value must end where the label
+    does, so a claim label never matches the front of a longer one such as
+    the blocked label.
     """
-    quoted = f'"?{re.escape(label)}"?'
+    quoted = rf'(?:"{re.escape(label)}"|{re.escape(label)}(?=[\s)]|$))'
     not_labeled = rf"labels\s*!=\s*{quoted}"
     empty = r"labels\s+IS\s+EMPTY"
     clause = re.compile(

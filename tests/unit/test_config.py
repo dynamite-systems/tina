@@ -567,7 +567,7 @@ def test_jira_structured_inputs_build_the_query(tmp_path: Path) -> None:
 
     assert cfg.track("vul").query == (
         'project = VUL AND status = "Open" AND "Team" in ("Payments", "Search")'
-        ' AND assignee IS EMPTY AND (labels IS EMPTY OR labels not in ("tina-blocked"))'
+        ' AND assignee IS EMPTY AND (labels IS EMPTY OR labels != "tina-blocked")'
         " AND (labels not in (wontfix)) ORDER BY created ASC"
     )
 
@@ -576,7 +576,7 @@ def test_a_blocked_transition_drops_the_label_guard_from_the_built_query(tmp_pat
     text = JIRA_PARTS.replace('project = "VUL"', 'project = "VUL"\nblocked_transition = "Blocked"')
     cfg = config.load(write(tmp_path, text))
 
-    assert 'labels not in ("tina-blocked")' not in cfg.track("vul").query
+    assert 'labels != "tina-blocked"' not in cfg.track("vul").query
     assert "(labels not in (wontfix))" in cfg.track("vul").query, "extra still applies"
     assert cfg.track("vul").blocked_transition == "Blocked"
 
@@ -712,9 +712,9 @@ def test_a_jira_lifecycle_label_with_punctuation_is_kept(tmp_path: Path) -> None
         '\nblocked_label = "tina.blocked_#1"',
     )
 
-    assert 'labels not in ("tina.blocked_#1", "bot:claimed/v2")' in (
-        config.load(write(tmp_path, text)).track("vul").query
-    )
+    query = config.load(write(tmp_path, text)).track("vul").query
+    assert '(labels IS EMPTY OR labels != "tina.blocked_#1")' in query
+    assert '(labels IS EMPTY OR labels != "bot:claimed/v2")' in query
 
 
 def test_the_raw_escape_hatches_still_take_quotes_and_backslashes(tmp_path: Path) -> None:
@@ -793,7 +793,8 @@ def test_a_handoff_label_ors_its_branch_onto_the_built_query(tmp_path: Path) -> 
 
     assert cfg.track("deps").query == (
         '(project = SEC AND status = "Open" AND "Team" in ("Payments") AND assignee IS EMPTY'
-        ' AND (labels IS EMPTY OR labels not in ("tina-blocked", "bot-claimed")))'
+        ' AND (labels IS EMPTY OR labels != "tina-blocked")'
+        ' AND (labels IS EMPTY OR labels != "bot-claimed"))'
         ' OR (project = SEC AND labels = "to-deps" AND statusCategory != Done)'
         " ORDER BY created ASC"
     )

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+from tina import config, sources
 from tina.models import WorkItem
 from tina.query import jira_query
 from tina.sources.base import SourceError, is_truncated
@@ -668,6 +670,84 @@ def test_a_claim_transition_track_still_offers_back_reopened_bot_held_items() ->
     assert sent == [jql]
     assert "(assignee IS EMPTY OR assignee = currentUser())" in jql
     assert [item.id for item in items] == ["VUL-1", "VUL-2"]
+
+
+STRUCTURED = """
+harness = "pi"
+
+[harnesses.pi]
+command = ["pi", "--prompt-file", "{prompt_file}"]
+
+[vul]
+source = "jira"
+project = "VUL"
+"""
+STRUCTURED_HEAD = 'project = VUL AND status = "Open"'
+STRUCTURED_TAIL = " ORDER BY created ASC"
+
+
+@pytest.mark.parametrize(
+    ("settings", "predicate"),
+    [
+        # claim and blocked labels together: only the claim clause inverts
+        (
+            'claim = "label"\nclaim_label = "bot-claimed"',
+            ' AND assignee IS EMPTY AND (labels IS EMPTY OR labels != "tina-blocked")'
+            ' AND labels = "bot-claimed"',
+        ),
+        # a claim label that prefixes the blocked label inverts alone
+        (
+            'claim = "label"\nclaim_label = "tina"',
+            ' AND assignee IS EMPTY AND (labels IS EMPTY OR labels != "tina-blocked")'
+            ' AND labels = "tina"',
+        ),
+        # a blocked transition drops the blocked label, leaving the claim label alone
+        (
+            'claim = "label"\nclaim_label = "bot-claimed"\nblocked_transition = "Blocked"',
+            ' AND assignee IS EMPTY AND labels = "bot-claimed"',
+        ),
+        (
+            'claim = "assign"',
+            f' AND assignee = "{BOT}" AND (labels IS EMPTY OR labels != "tina-blocked")',
+        ),
+    ],
+)
+def test_claimed_inverts_the_query_a_structured_track_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: str, predicate: str
+) -> None:
+    """The query Tina generates is one `claimed` can invert, under every claim policy."""
+    monkeypatch.setenv("JIRA_BASE_URL", BASE)
+    monkeypatch.setenv("JIRA_BOT_ACCOUNT_ID", BOT)
+    path = tmp_path / "tina.toml"
+    path.write_text(STRUCTURED + settings + "\n")
+    track = config.load(path).track("vul")
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == SEARCH_PATH
+        sent.append(json.loads(request.content)["jql"])
+        return httpx.Response(200, json={"issues": [issue()]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    items = sources.build(track, client).claimed(track.query)
+
+    assert [item.id for item in items] == ["VUL-1"]
+    assert sent == [STRUCTURED_HEAD + predicate + STRUCTURED_TAIL]
+
+
+def test_claimed_under_claim_none_on_a_structured_track_makes_no_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JIRA_BASE_URL", BASE)
+    path = tmp_path / "tina.toml"
+    path.write_text(STRUCTURED + 'claim = "none"\n')
+    track = config.load(path).track("vul")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("claim = 'none' has no claims to count")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert sources.build(track, client).claimed(track.query) == []
 
 
 # --- handoff: a label consumed at claim (ADR-020) -----------------------------
