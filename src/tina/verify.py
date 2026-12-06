@@ -153,13 +153,9 @@ def _is_enterprise_web(host: str, path: str) -> bool:
     api = urlsplit(base)
     api_host = (api.hostname or "").lower()
     api_path = api.path.rstrip("/")
-    web_host = api_host.removeprefix("api.")
-    if host != web_host:
-        return False
-    if host == api_host:
-        # Same host: only an API path prefix tells web pages from API resources.
-        return bool(api_path) and path != api_path and not path.startswith(f"{api_path}/")
-    return True
+    if api_path:
+        return host == api_host and path != api_path and not path.startswith(f"{api_path}/")
+    return api_host.startswith("api.") and host == api_host.removeprefix("api.")
 
 
 def _github_api(path: str, fragment: str) -> str | None:

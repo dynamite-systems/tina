@@ -232,8 +232,21 @@ def test_github_enterprise_api_urls_pass_through(monkeypatch: pytest.MonkeyPatch
     for url in (
         "https://ghe.example/api/v3/repos/acme/api/issues/7",
         "https://ghe.example/api/v3/repos/acme/api",
+        "https://ghe.example/api/v3/",
     ):
         assert verify.api_url(url) == url
+
+
+def test_a_ghes_host_named_api_keeps_its_web_pages_on_that_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_API_URL", "https://api.ghe.example/api/v3")
+    assert verify.api_url("https://api.ghe.example/acme/api/pull/7") == (
+        "https://api.ghe.example/api/v3/repos/acme/api/issues/7"
+    )
+    assert verify.api_url("https://ghe.example/acme/api/pull/7") == (
+        "https://ghe.example/acme/api/pull/7"
+    )
 
 
 def test_an_unconfigured_enterprise_host_passes_through(monkeypatch: pytest.MonkeyPatch) -> None:
