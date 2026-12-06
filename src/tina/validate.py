@@ -207,8 +207,8 @@ def parse_frontmatter(text: str) -> dict[str, Any] | None:
     if end == -1:
         return None
     try:
-        fields = yaml.safe_load(text[4:end])
-    except yaml.YAMLError as exc:
+        fields = yaml.safe_load(text[4 : end + 1])
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
         raise FrontmatterError(f"frontmatter is not valid YAML: {exc}") from None
     if not isinstance(fields, dict):
         raise FrontmatterError("frontmatter must be a YAML mapping")

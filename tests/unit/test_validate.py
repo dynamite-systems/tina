@@ -168,6 +168,32 @@ def test_nonstring_metadata_is_an_error(tmp_path: Path) -> None:
     assert any("frontmatter 'description' must be a string" in e for e in report.errors)
 
 
+def test_an_impossible_date_is_a_frontmatter_error(tmp_path: Path) -> None:
+    report = validate.validate(
+        project(
+            tmp_path,
+            ROUTER.replace(
+                "description: Fix the vulnerability named by the work item.",
+                "description: 2025-02-30",
+            ),
+        )
+    )
+
+    assert any("frontmatter is not valid YAML" in e for e in report.errors), report.errors
+
+
+def test_a_literal_description_keeps_its_final_line_break(tmp_path: Path) -> None:
+    literal = "description: |\n  " + "x" * 1024 + "\n"
+    report = validate.validate(
+        project(
+            tmp_path,
+            ROUTER.replace("description: Fix the vulnerability named by the work item.\n", literal),
+        )
+    )
+
+    assert any("description exceeds 1024 chars" in e for e in report.errors), report.errors
+
+
 def test_custom_yaml_tags_are_rejected(tmp_path: Path) -> None:
     router = ROUTER.replace("name: remediate", "name: !!python/object/apply:os.system ['true']")
 
