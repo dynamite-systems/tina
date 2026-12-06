@@ -315,7 +315,7 @@ def dispatch_track(
         return
 
     if track.mode == "sweep":
-        _dispatch_sweep(config, track, policy, executor, dry_run)
+        _dispatch_sweep(config, track, policy, executor, dry_run, governor)
         return
 
     effective, limit_origin = _effective_limit(limit, track, policy)
@@ -383,7 +383,7 @@ def _governed(
             "governor failed; using the ceiling", extra={"track": track, "error": str(exc)}
         )
         return ceiling, origin
-    if cap is None or cap >= ceiling:
+    if cap is None or max(cap, 0) >= ceiling:
         return ceiling, origin
     return max(cap, 0), "governor"
 
@@ -476,6 +476,7 @@ def _dispatch_sweep(
     policy: control.LoadedPolicy,
     executor: Executor | None,
     dry_run: bool,
+    governor: Governor | None = None,
 ) -> None:
     """Enqueue exactly one worker with no item. No source, no query.
 
@@ -483,42 +484,72 @@ def _dispatch_sweep(
     skill discovers its own work. The control file still gates it — a sweep
     launch counts as one worker, so `max_concurrency = 0` launches nothing —
     and so does a sweep worker still in flight, or an hour-long sweep on a
-    15-minute scheduler stacks four deep (ADR-016).
+    15-minute scheduler stacks four deep (ADR-016). A governor is asked and
+    told as on any cycle (ADR-017), with a ceiling of that one worker; no
+    query runs, so it hears that nothing matched.
     """
     if policy.max_concurrency is not None and policy.max_concurrency < 1:
         workers, limit_origin = 0, "max_concurrency"
     else:
         workers, limit_origin = 1, "sweep"
     if dry_run:
-        fields = _sweep_dispatch_fields(track.name, workers, limit_origin, in_flight=0)
+        fields = _sweep_dispatch_fields(
+            track.name, workers, limit_origin, in_flight=0, ceiling=workers, cap=workers
+        )
         logger.info("dispatching", extra=fields | {"dry_run": True})
         _preview_sweep(config, track, workers, policy)
         return
 
     executor = executor or executors.build(config)
     in_flight = executor.running(track.name)
+    ceiling = workers
+    cap, limit_origin = _governed(governor, track.name, ceiling, len(in_flight), limit_origin)
+    workers = min(cap, 1)
     if workers and in_flight:
         workers, limit_origin = 0, "in_flight"
     logger.info(
         "dispatching",
-        extra=_sweep_dispatch_fields(track.name, workers, limit_origin, len(in_flight)),
+        extra=_sweep_dispatch_fields(
+            track.name, workers, limit_origin, len(in_flight), ceiling=ceiling, cap=cap
+        ),
     )
-    if workers:
-        executor.enqueue(track.name)
-        logger.info("enqueued", extra=_sweep_fields(track.name, config.executor))
-    elif in_flight:
-        logger.info("already in flight", extra=_sweep_fields(track.name, config.executor))
+    launched = 0
+    try:
+        if workers:
+            executor.enqueue(track.name)
+            logger.info("enqueued", extra=_sweep_fields(track.name, config.executor))
+            launched = 1
+        elif in_flight:
+            logger.info("already in flight", extra=_sweep_fields(track.name, config.executor))
+    finally:
+        _report_to_governor(
+            governor,
+            track.name,
+            ceiling=ceiling,
+            cap=cap,
+            in_flight=len(in_flight),
+            budget=workers,
+            matched=0,
+            launched=launched,
+        )
 
 
 def _sweep_dispatch_fields(
-    track: str, workers: int, limit_origin: str, in_flight: int
+    track: str, workers: int, limit_origin: str, in_flight: int, ceiling: int, cap: int
 ) -> dict[str, Any]:
-    """The sweep `dispatching` record, one shape across real and dry runs."""
+    """The sweep `dispatching` record, one shape across real and dry runs.
+
+    The ceiling and the cap are separate fields, as on a queue track
+    (ADR-017), so a sweep the governor held is told apart from one a human
+    held.
+    """
     return {
         "track": track,
         "mode": "sweep",
         "workers": workers,
         "limit_origin": limit_origin,
+        "ceiling": ceiling,
+        "effective_limit": cap,
         "in_flight": in_flight,
     }
 
