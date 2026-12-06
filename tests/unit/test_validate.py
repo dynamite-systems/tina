@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tina import validate
 
 CONFIG = """
@@ -145,6 +147,21 @@ def test_absolute_references_beside_urls_are_still_rejected(tmp_path: Path) -> N
     assert "absolute path reference '/app/skills/task.md'" in errors
     assert "absolute path reference '/home/user/skill.md'" in errors
     assert "absolute path reference '/opt/x.md'" in errors
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "|https://example.com|/app/skills/task.md|",
+        '{"url":"https://example.com","path":"/app/skills/task.md"}',
+        "`https://example.com`/app/skills/task.md",
+        "https:///app/skills/task.md",
+    ],
+)
+def test_a_url_does_not_swallow_a_reference_glued_to_it(tmp_path: Path, line: str) -> None:
+    report = validate.validate(project(tmp_path, ROUTER + "\n" + line + "\n"))
+
+    assert any("'/app/skills/task.md'" in error for error in report.errors), report.errors
 
 
 def test_unknown_tokens_in_prose_are_rejected_but_code_is_exempt(tmp_path: Path) -> None:

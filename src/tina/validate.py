@@ -64,7 +64,8 @@ _CODE_SPAN = re.compile(r"`[^`\n]*`")
 # names a web page, so reference rules skip matches inside one. A `file:`
 # URL is a filesystem reference and gets no exemption.
 _URL = re.compile(
-    r"(?<![A-Za-z0-9+.-])(?![Ff][Ii][Ll][Ee]:)[A-Za-z][A-Za-z0-9+.-]*://[^\s<>()\[\]]+"
+    r"(?<![A-Za-z0-9+.-])(?![Ff][Ii][Ll][Ee]:)[A-Za-z][A-Za-z0-9+.-]*://"
+    r"[^/\s<>()\[\]\"'`|\\][^\s<>()\[\]\"'`|\\]*"
 )
 
 
