@@ -1626,7 +1626,9 @@ claim = "none"
     monkeypatch.setattr(
         sources,
         "build",
-        lambda track, client=client: GitHubSource(repo="acme/api", client=client, bot_login="bot"),
+        lambda track, client=client, **kw: GitHubSource(
+            repo="acme/api", client=client, bot_login="bot"
+        ),
     )
     executor = FakeExecutor()
     monkeypatch.setattr(executors, "build", lambda config: executor)

@@ -450,41 +450,36 @@ def _matches_qualifiers(issue: Issue, q: str) -> bool:
     """
     labels = {name.lower() for name in issue.label_names}
     milestone = issue.milestone.title.lower() if issue.milestone else None
+    matched = True
     for token in _QUERY_TOKEN.findall(q):
         lowered = token.lower()
         if lowered in _STATE_QUALIFIERS:
-            if issue.state != _STATE_QUALIFIERS[lowered]:
-                return False
+            matched &= issue.state == _STATE_QUALIFIERS[lowered]
         elif lowered == NO_ASSIGNEE:
-            if issue.assignees:
-                return False
+            matched &= not issue.assignees
         elif lowered.startswith("label:"):
-            if not _label_values(lowered) & labels:
-                return False
+            matched &= bool(_label_values(lowered) & labels)
         elif lowered.startswith("-label:"):
-            if _label_values(lowered.removeprefix("-")) & labels:
-                return False
+            matched &= not _label_values(lowered.removeprefix("-")) & labels
         elif lowered.startswith("milestone:"):
-            if milestone != _milestone_value(lowered):
-                return False
+            matched &= milestone == _milestone_value(lowered)
         elif lowered.startswith("-milestone:"):
-            if milestone == _milestone_value(lowered.removeprefix("-")):
-                return False
+            matched &= milestone != _milestone_value(lowered.removeprefix("-"))
         elif lowered == "no:milestone":
-            if milestone is not None:
-                return False
+            matched &= milestone is None
         elif not _is_immutable(lowered):
             raise SourceError(
                 f"github: the eligibility re-check cannot evaluate {token!r} in {q!r}",
                 fix="Drop the term from the track query, or express it with state, "
                 "no:assignee, label:, or milestone: qualifiers.",
             )
-    return True
+    return matched
 
 
 def _is_immutable(token: str) -> bool:
     positive = token.removeprefix("-")
-    return positive in _IMMUTABLE_QUALIFIERS or positive.split(":", 1)[0] in _IMMUTABLE_KEYS
+    key, _, value = positive.partition(":")
+    return positive in _IMMUTABLE_QUALIFIERS or (bool(value) and key in _IMMUTABLE_KEYS)
 
 
 def _milestone_value(token: str) -> str:

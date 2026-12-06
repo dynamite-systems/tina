@@ -683,7 +683,9 @@ def test_matches_reads_negated_quoted_and_absent_milestones() -> None:
         "repo:acme/api is:open comments:>5",
         "repo:acme/api is:open updated:>2026-01-01",
         "repo:acme/api is:open label:bug OR label:fix",
+        "repo:acme/api is:open label:fix OR label:bug",
         "repo:acme/api is:open crash",
+        "repo:acme/api is:open repo",
     ],
 )
 def test_a_predicate_the_re_check_cannot_evaluate_is_rejected(q: str) -> None:
