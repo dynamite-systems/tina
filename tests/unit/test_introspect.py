@@ -79,8 +79,8 @@ def test_the_track_identity_is_not_documented_as_a_key() -> None:
     assert "name" not in {row.key for row in introspect.options()}
     assert "name (" not in introspect.options_text()
     schema = json.loads(introspect.options_json())
-    assert "name" not in schema["properties"]
     assert "name" not in schema["required"]
+    assert "name" in schema["properties"], "a table may repeat its own key as name"
 
 
 def test_tracks_text_marks_disabled_tracks(tmp_path: Path) -> None:

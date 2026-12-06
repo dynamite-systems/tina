@@ -159,7 +159,6 @@ def options_text() -> str:
 def options_json() -> str:
     schema = TrackConfig.model_json_schema()
     for key in INTERNAL:
-        schema["properties"].pop(key, None)
         if key in schema.get("required", []):
             schema["required"].remove(key)
     for key, description in DESCRIPTIONS.items():
