@@ -60,6 +60,13 @@ _REL_REF = re.compile(r"(?:paths|references)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)
 _TOKEN = re.compile(r"\$\{?([A-Z][A-Z0-9_]*)\}?")
 _FENCE = re.compile(r"^[ \t]*```.*?^[ \t]*```", re.MULTILINE | re.DOTALL)
 _CODE_SPAN = re.compile(r"`[^`\n]*`")
+# A URL's path is not a filesystem reference: `https://example.com/app/x`
+# names a web page, so reference rules skip matches inside one. A `file:`
+# URL is a filesystem reference and gets no exemption.
+_URL = re.compile(
+    r"(?<![A-Za-z0-9+.-])(?![Ff][Ii][Ll][Ee]:)[A-Za-z][A-Za-z0-9+.-]*://"
+    r"[^/\s<>()\[\]\"'`|\\][^\s<>()\[\]\"'`|\\]*"
+)
 
 
 @dataclass(frozen=True)
@@ -228,8 +235,11 @@ def check_references(skill_dir: Path) -> list[str]:
     errors = []
     for md in sorted(skill_dir.rglob("*.md")):
         text = md.read_text(encoding="utf-8")
+        urls = [m.span() for m in _URL.finditer(text)]
         for rule in _REF_RULES:
             for match in rule.pattern.finditer(text):
+                if any(start <= match.start() < end for start, end in urls):
+                    continue
                 errors.append(
                     f"{md}: {rule.message} '{match.group(0)}' — skill references "
                     f"must be relative to the skill root"

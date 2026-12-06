@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tina import validate
 
 CONFIG = """
@@ -120,6 +122,46 @@ def test_absolute_and_variable_indirected_references_are_rejected(tmp_path: Path
     errors = "\n".join(report.errors)
     assert "absolute path reference '/app/tracks/remediate/references/x.md'" in errors
     assert "variable-indirected reference '$SKILL_DIR/paths/y.md'" in errors
+
+
+def test_url_paths_are_not_absolute_references(tmp_path: Path) -> None:
+    router = ROUTER + (
+        "\nSee https://example.com/app/settings and"
+        " [the docs](https://docs.example.com/home/user/guide).\n"
+        "Or <http://example.com/etc/x>.\n"
+    )
+    report = validate.validate(project(tmp_path, router))
+
+    assert report.ok, report.errors
+
+
+def test_absolute_references_beside_urls_are_still_rejected(tmp_path: Path) -> None:
+    router = ROUTER + (
+        "\nSee https://example.com/app/settings, then /app/skills/task.md"
+        " and [this](/home/user/skill.md), not file:///opt/x.md\n"
+    )
+    report = validate.validate(project(tmp_path, router))
+
+    errors = "\n".join(report.errors)
+    assert len(report.errors) == 3, errors
+    assert "absolute path reference '/app/skills/task.md'" in errors
+    assert "absolute path reference '/home/user/skill.md'" in errors
+    assert "absolute path reference '/opt/x.md'" in errors
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "|https://example.com|/app/skills/task.md|",
+        '{"url":"https://example.com","path":"/app/skills/task.md"}',
+        "`https://example.com`/app/skills/task.md",
+        "https:///app/skills/task.md",
+    ],
+)
+def test_a_url_does_not_swallow_a_reference_glued_to_it(tmp_path: Path, line: str) -> None:
+    report = validate.validate(project(tmp_path, ROUTER + "\n" + line + "\n"))
+
+    assert any("'/app/skills/task.md'" in error for error in report.errors), report.errors
 
 
 def test_unknown_tokens_in_prose_are_rejected_but_code_is_exempt(tmp_path: Path) -> None:
