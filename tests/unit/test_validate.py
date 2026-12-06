@@ -99,6 +99,118 @@ def test_frontmatter_is_required(tmp_path: Path) -> None:
     assert any("missing or unterminated YAML frontmatter" in e for e in report.errors)
 
 
+def test_a_quoted_name_is_decoded_before_it_is_checked(tmp_path: Path) -> None:
+    router = ROUTER.replace("name: remediate", 'name: "remediate"  # the track')
+
+    report = validate.validate(project(tmp_path, router))
+
+    assert report.ok, report.errors
+
+
+def test_crlf_frontmatter_passes(tmp_path: Path) -> None:
+    path = project(tmp_path)
+    (tmp_path / "tracks" / "remediate" / "SKILL.md").write_bytes(
+        ROUTER.replace("\n", "\r\n").encode()
+    )
+
+    report = validate.validate(path)
+
+    assert report.ok, report.errors
+
+
+def test_a_folded_description_is_measured_by_its_decoded_value(tmp_path: Path) -> None:
+    folded = "description: >-\n" + "  word\n" * 300
+    report = validate.validate(
+        project(
+            tmp_path,
+            ROUTER.replace("description: Fix the vulnerability named by the work item.", folded),
+        )
+    )
+
+    assert any("description exceeds 1024 chars" in e for e in report.errors)
+
+
+def test_a_literal_description_within_bounds_passes(tmp_path: Path) -> None:
+    literal = "description: |\n  Fix the vulnerability\n  named by the work item.\n"
+    report = validate.validate(
+        project(
+            tmp_path,
+            ROUTER.replace("description: Fix the vulnerability named by the work item.\n", literal),
+        )
+    )
+
+    assert report.ok, report.errors
+
+
+def test_malformed_yaml_frontmatter_is_an_error(tmp_path: Path) -> None:
+    router = ROUTER.replace("name: remediate", "name: [remediate")
+
+    report = validate.validate(project(tmp_path, router))
+
+    assert any("frontmatter is not valid YAML" in e for e in report.errors)
+
+
+def test_frontmatter_must_be_a_mapping(tmp_path: Path) -> None:
+    router = "---\n- remediate\n---\n\nWork item: $WORK_ITEM_KEY\n[paths/code.md](paths/code.md)\n"
+
+    report = validate.validate(project(tmp_path, router))
+
+    assert any("frontmatter must be a YAML mapping" in e for e in report.errors)
+
+
+def test_nonstring_metadata_is_an_error(tmp_path: Path) -> None:
+    router = ROUTER.replace(
+        "description: Fix the vulnerability named by the work item.", "description: 42"
+    )
+
+    report = validate.validate(project(tmp_path, router))
+
+    assert any("frontmatter 'description' must be a string" in e for e in report.errors)
+
+
+def test_an_impossible_date_is_a_frontmatter_error(tmp_path: Path) -> None:
+    report = validate.validate(
+        project(
+            tmp_path,
+            ROUTER.replace(
+                "description: Fix the vulnerability named by the work item.",
+                "description: 2025-02-30",
+            ),
+        )
+    )
+
+    assert any("frontmatter is not valid YAML" in e for e in report.errors), report.errors
+
+
+def test_a_literal_description_keeps_its_final_line_break(tmp_path: Path) -> None:
+    literal = "description: |\n  " + "x" * 1024 + "\n"
+    report = validate.validate(
+        project(
+            tmp_path,
+            ROUTER.replace("description: Fix the vulnerability named by the work item.\n", literal),
+        )
+    )
+
+    assert any("description exceeds 1024 chars" in e for e in report.errors), report.errors
+
+
+def test_custom_yaml_tags_are_rejected(tmp_path: Path) -> None:
+    router = ROUTER.replace("name: remediate", "name: !!python/object/apply:os.system ['true']")
+
+    report = validate.validate(project(tmp_path, router))
+
+    assert any("frontmatter is not valid YAML" in e for e in report.errors)
+
+
+def test_non_utf8_skill_is_a_diagnostic_not_a_traceback(tmp_path: Path) -> None:
+    path = project(tmp_path)
+    (tmp_path / "tracks" / "remediate" / "SKILL.md").write_bytes(b"---\nname: \xff\n---\n")
+
+    report = validate.validate(path)
+
+    assert any("could not read skill" in e for e in report.errors)
+
+
 def test_the_router_must_dispatch_to_files_that_exist(tmp_path: Path) -> None:
     report = validate.validate(project(tmp_path, paths={}))
 
