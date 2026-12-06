@@ -10,6 +10,7 @@ import pytest
 
 from tina.credentials import CredentialError
 from tina.models import WorkItem
+from tina.query import github_query
 from tina.sources.base import SourceError, is_truncated
 from tina.sources.github import NO_ASSIGNEE, GitHubSource
 
@@ -578,6 +579,29 @@ def test_claimed_under_a_label_claim_inverts_the_negated_label_token() -> None:
         label_source(handler).claimed(q)
 
     assert sent == [expected for _, expected in cases]
+
+
+def test_claimed_round_trips_a_built_query_with_a_spaced_claim_label() -> None:
+    """The builder quotes `-label:"in progress"`; the inversion keeps it one token.
+
+    The positive qualifier is quoted too, or search would read `label:in` and a
+    free-text `progress`. Required labels and the blocked exclusion are kept.
+    """
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.params["q"])
+        return httpx.Response(200, json={"items": [issue()]})
+
+    for claim_label, positive in (("in progress", 'label:"in progress"'), ("wip", "label:wip")):
+        q = github_query(
+            REPO, ["needs triage", "bug"], claim_label=claim_label, blocked_label="tina blocked"
+        )
+        source(handler, claim_policy="label", claim_label=claim_label).claimed(q)
+        assert sent.pop() == (
+            f'repo:{REPO} is:issue is:open no:assignee label:"needs triage" label:"bug" '
+            f'-label:"tina blocked" {positive}'
+        )
 
 
 def test_a_query_with_no_negated_claim_label_is_a_source_error() -> None:
