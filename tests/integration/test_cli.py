@@ -1292,6 +1292,7 @@ def test_a_verifier_error_keeps_the_agent_report(
             "outcome": "resolved",
             "details": "opened a PR",
             "artifacts": [{"kind": "github:pr", "url": pr}],
+            "verified": True,
         },
     )
 

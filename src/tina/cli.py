@@ -1035,7 +1035,11 @@ def _run_error(
             "item": item.id,
             "stage": stage,
             "error": f"{type(exc).__name__}: {exc}",
-            "report": report.model_dump(mode="json") if report is not None else None,
+            "report": (
+                report.model_copy(update={"verified": None}).model_dump(mode="json")
+                if report is not None
+                else None
+            ),
             "exit_code": exit_code,
             "duration_seconds": round(time.monotonic() - started, 3),
             "run_url": run_url,
