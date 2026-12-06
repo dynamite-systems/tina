@@ -53,7 +53,8 @@ class FakeGitHub(BaseHTTPRequestHandler):
                 for n, i in self.issues.items()
                 if "bot-claimed" not in {x["name"] for x in i["labels"]}
             ]
-            self._json({"items": matched})
+            here = f"http://{self.headers['Host']}/repos/{REPO}"
+            self._json({"items": [i | {"repository_url": here} for i in matched]})
         elif self.path.startswith(f"/repos/{REPO}/issues/"):
             number = int(self.path.rsplit("/", 1)[1])
             if number in self.issues:
