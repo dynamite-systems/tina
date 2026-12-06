@@ -147,8 +147,8 @@ class Change(BaseModel):
 class ChangelogPage(BaseModel):
     """`GET /rest/api/3/issue/{key}/changelog`, oldest first."""
 
-    total: int = 0
-    values: list[Change] = Field(default_factory=list)
+    total: int
+    values: list[Change]
 
 
 class JiraSource:
@@ -264,12 +264,14 @@ class JiraSource:
 
         Jira offers no conditional assignment, so the race cannot be closed
         before the write; the changelog records, server-side, what each write
-        replaced. The newest assignee change the bot authored that made the
-        bot the assignee is that write. If it replaced another account, the
-        claim loses and that account is reassigned, unless the issue has
-        moved on again since. A second worker for the same bot writes no
-        change, so duplicate workers still both proceed (ADR-004). A failed
-        read raises: an unconfirmed claim must not start the harness.
+        replaced. The newest assignee change that made the bot the assignee
+        decides. If the bot made it and it replaced another account, the claim
+        loses and that account is reassigned, unless the issue has moved on
+        again since. If a person made it, handing the issue to the bot, the
+        claim stands. A second worker for the same bot writes no change, so
+        duplicate workers still both proceed (ADR-004). A failed read, or a
+        changelog with no such change in it, raises: an unconfirmed claim must
+        not start the harness.
         """
         path = f"{ISSUE_PATH}/{item.id}/changelog"
         page = parse_payload(
@@ -287,17 +289,22 @@ class JiraSource:
             page = parse_payload(ChangelogPage, response, "jira", path)
         latest = next(
             (
-                change_item
+                (change, change_item)
                 for change in reversed(page.values)
                 for change_item in reversed(change.items)
                 if "assignee" in (change_item.field_id, change_item.field)
                 and change_item.to == self.bot_account_id
-                and change.author is not None
-                and change.author.account_id == self.bot_account_id
             ),
             None,
         )
-        previous = latest.from_ if latest else None
+        if latest is None:
+            raise SourceError(
+                f"jira: the changelog of {item.id} does not show the claim's assignment"
+            )
+        change, change_item = latest
+        if change.author is None or change.author.account_id != self.bot_account_id:
+            return False
+        previous = change_item.from_
         if not previous or previous == self.bot_account_id:
             return False
 

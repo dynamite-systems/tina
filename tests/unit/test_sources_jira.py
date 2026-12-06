@@ -37,6 +37,14 @@ def issue(
     }
 
 
+CLAIM_CHANGELOG = {
+    "total": 1,
+    "values": [
+        {"author": {"accountId": BOT}, "items": [{"fieldId": "assignee", "from": None, "to": BOT}]}
+    ],
+}
+
+
 def source(handler, **kwargs: Any) -> JiraSource:
     return JiraSource(
         client=httpx.Client(transport=httpx.MockTransport(handler)),
@@ -93,6 +101,8 @@ def test_claim_assigns_then_confirms(work_item: WorkItem) -> None:
         if request.method == "PUT":
             state["assignee"] = {"accountId": BOT}
             return httpx.Response(204)
+        if request.url.path.endswith("/changelog"):
+            return httpx.Response(200, json=CLAIM_CHANGELOG)
         return httpx.Response(200, json=issue(assignee=state["assignee"]))
 
     assert source(handler).claim(work_item) is True
@@ -279,6 +289,45 @@ def test_an_unreadable_changelog_stops_the_claim(work_item: WorkItem) -> None:
         source(handler).claim(work_item)
 
 
+def test_an_old_overwrite_does_not_undo_a_later_handoff_to_the_bot(work_item: WorkItem) -> None:
+    """The bot once overwrote someone and handed the issue back. Later a person
+    hands it to the bot just before this claim's write, so the write changes
+    nothing. The person's handoff is the newest assignment, so it stands."""
+    jira = FakeJira(before_put=lambda fake: fake.assign(HUMAN, BOT))
+    jira.history += [
+        assignee_change("1", BOT, "someone-else", BOT),
+        assignee_change("2", BOT, BOT, "someone-else"),
+        assignee_change("3", "someone-else", "someone-else", None),
+    ]
+
+    assert source(jira.handler).claim(work_item) is True
+    assert jira.assignee == BOT
+    assert jira.puts == [BOT]
+
+
+@pytest.mark.parametrize(
+    "changelog",
+    [
+        issue(assignee={"accountId": BOT}),
+        {"total": 1, "values": [assignee_change("1", HUMAN, None, HUMAN)]},
+    ],
+    ids=["not a changelog", "no assignment to the bot"],
+)
+def test_a_changelog_that_cannot_confirm_the_claim_stops_it(
+    work_item: WorkItem, changelog: dict[str, Any]
+) -> None:
+    jira = FakeJira()
+    real = jira.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == CHANGELOG_PATH:
+            return httpx.Response(200, json=changelog)
+        return real(request)
+
+    with pytest.raises(SourceError):
+        source(handler).claim(work_item)
+
+
 # --- claim policies: assign is idempotent, label is a set add (ADR-014) ------
 
 
@@ -323,6 +372,8 @@ def test_claim_transition_is_applied_after_a_successful_assign(work_item: WorkIt
         if request.method == "PUT":
             state["assignee"] = {"accountId": BOT}
             return httpx.Response(204)
+        if request.url.path.endswith("/changelog"):
+            return httpx.Response(200, json=CLAIM_CHANGELOG)
         return httpx.Response(200, json=issue(assignee=state["assignee"]))
 
     jira = source(handler, claim_transition="In Progress")
@@ -347,6 +398,8 @@ def test_an_unavailable_transition_is_logged_and_the_claim_stands(
         if request.method == "PUT":
             state["assignee"] = {"accountId": BOT}
             return httpx.Response(204)
+        if request.url.path.endswith("/changelog"):
+            return httpx.Response(200, json=CLAIM_CHANGELOG)
         return httpx.Response(200, json=issue(assignee=state["assignee"]))
 
     with caplog.at_level(logging.WARNING):
@@ -367,6 +420,8 @@ def test_a_failed_transition_is_logged_and_the_claim_stands(
         if request.method == "PUT":
             state["assignee"] = {"accountId": BOT}
             return httpx.Response(204)
+        if request.url.path.endswith("/changelog"):
+            return httpx.Response(200, json=CLAIM_CHANGELOG)
         return httpx.Response(200, json=issue(assignee=state["assignee"]))
 
     with caplog.at_level(logging.WARNING):
@@ -619,6 +674,8 @@ def test_a_handoff_under_assign_consumes_the_label_then_assigns(
             else:
                 state["labels"] = []
             return httpx.Response(204)
+        if request.url.path.endswith("/changelog"):
+            return httpx.Response(200, json=CLAIM_CHANGELOG)
         return httpx.Response(200, json=issue(assignee=state["assignee"], labels=state["labels"]))
 
     assert handoff_source(handler, "assign").claim(work_item) is expected

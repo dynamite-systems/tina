@@ -493,8 +493,9 @@ assigned to the bot, but the person keeps it, and the worker exits
 `no_action_needed` without starting the harness. A second worker for the same
 bot writes no change, so both proceed — the tolerated duplicate. GitHub's
 assign API is an idempotent add with no conditional, so GitHub claiming is
-racy — mitigate with assign-then-reread, and exit `no_action_needed` if not the sole assignee. A small window remains, which is
-acceptable because duplicate workers are already the tolerated failure mode.
+racy — mitigate with assign-then-reread, and exit `no_action_needed` if not
+the sole assignee. A small window remains, which is acceptable because
+duplicate workers are already the tolerated failure mode.
 
 ---
 
