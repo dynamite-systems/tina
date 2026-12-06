@@ -3145,6 +3145,7 @@ def test_a_governor_holding_a_sweep_is_named_in_the_record(
     record = next(json.loads(r) for r in records.getvalue().splitlines() if '"dispatching"' in r)
     assert record["workers"] == 0
     assert record["limit_origin"] == "governor"
+    assert (record["ceiling"], record["effective_limit"]) == (1, 0)
 
 
 def test_a_governor_sees_a_sweep_already_in_flight(
@@ -3168,6 +3169,7 @@ def test_a_governor_sees_a_sweep_already_in_flight(
     }
     record = next(json.loads(r) for r in records.getvalue().splitlines() if '"dispatching"' in r)
     assert record["limit_origin"] == "in_flight"
+    assert (record["ceiling"], record["effective_limit"]) == (1, 1)
 
 
 def test_a_governor_cannot_lift_the_limit_exemption_or_the_one_worker_sweep(
@@ -3177,7 +3179,7 @@ def test_a_governor_cannot_lift_the_limit_exemption_or_the_one_worker_sweep(
     governor = FakeGovernor(cap=50)
 
     cli.dispatch_track(
-        config.load(sweep_project), "reap", limit=5, executor=executor, governor=governor
+        config.load(sweep_project), "reap", limit=0, executor=executor, governor=governor
     )
 
     assert governor.asked == [("reap", 1, 0)], "--limit does not reach a sweep's ceiling"
@@ -3197,6 +3199,19 @@ def test_a_governor_sees_a_sweep_held_by_the_control_file(
     assert governor.asked == [("reap", 0, 0)]
     assert executor.enqueued == []
     assert governor.recorded[0]["launched"] == 0
+
+
+def test_a_negative_governor_cap_does_not_take_credit_for_a_human_hold(
+    sweep_project: Path, no_source: None, records: io.StringIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TINA_CONTROL_INLINE", "max_concurrency = 0")
+
+    cli.dispatch_track(
+        config.load(sweep_project), "reap", executor=FakeExecutor(), governor=FakeGovernor(cap=-1)
+    )
+
+    record = next(json.loads(r) for r in records.getvalue().splitlines() if '"dispatching"' in r)
+    assert record["limit_origin"] == "max_concurrency"
 
 
 def test_a_broken_governor_degrades_a_sweep_to_the_static_policy(

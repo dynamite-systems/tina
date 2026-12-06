@@ -383,7 +383,7 @@ def _governed(
             "governor failed; using the ceiling", extra={"track": track, "error": str(exc)}
         )
         return ceiling, origin
-    if cap is None or cap >= ceiling:
+    if cap is None or max(cap, 0) >= ceiling:
         return ceiling, origin
     return max(cap, 0), "governor"
 
@@ -493,7 +493,9 @@ def _dispatch_sweep(
     else:
         workers, limit_origin = 1, "sweep"
     if dry_run:
-        fields = _sweep_dispatch_fields(track.name, workers, limit_origin, in_flight=0)
+        fields = _sweep_dispatch_fields(
+            track.name, workers, limit_origin, in_flight=0, ceiling=workers, cap=workers
+        )
         logger.info("dispatching", extra=fields | {"dry_run": True})
         _preview_sweep(config, track, workers, policy)
         return
@@ -507,34 +509,47 @@ def _dispatch_sweep(
         workers, limit_origin = 0, "in_flight"
     logger.info(
         "dispatching",
-        extra=_sweep_dispatch_fields(track.name, workers, limit_origin, len(in_flight)),
+        extra=_sweep_dispatch_fields(
+            track.name, workers, limit_origin, len(in_flight), ceiling=ceiling, cap=cap
+        ),
     )
-    if workers:
-        executor.enqueue(track.name)
-        logger.info("enqueued", extra=_sweep_fields(track.name, config.executor))
-    elif in_flight:
-        logger.info("already in flight", extra=_sweep_fields(track.name, config.executor))
-    _report_to_governor(
-        governor,
-        track.name,
-        ceiling=ceiling,
-        cap=cap,
-        in_flight=len(in_flight),
-        budget=workers,
-        matched=0,
-        launched=workers,
-    )
+    launched = 0
+    try:
+        if workers:
+            executor.enqueue(track.name)
+            logger.info("enqueued", extra=_sweep_fields(track.name, config.executor))
+            launched = 1
+        elif in_flight:
+            logger.info("already in flight", extra=_sweep_fields(track.name, config.executor))
+    finally:
+        _report_to_governor(
+            governor,
+            track.name,
+            ceiling=ceiling,
+            cap=cap,
+            in_flight=len(in_flight),
+            budget=workers,
+            matched=0,
+            launched=launched,
+        )
 
 
 def _sweep_dispatch_fields(
-    track: str, workers: int, limit_origin: str, in_flight: int
+    track: str, workers: int, limit_origin: str, in_flight: int, ceiling: int, cap: int
 ) -> dict[str, Any]:
-    """The sweep `dispatching` record, one shape across real and dry runs."""
+    """The sweep `dispatching` record, one shape across real and dry runs.
+
+    The ceiling and the cap are separate fields, as on a queue track
+    (ADR-017), so a sweep the governor held is told apart from one a human
+    held.
+    """
     return {
         "track": track,
         "mode": "sweep",
         "workers": workers,
         "limit_origin": limit_origin,
+        "ceiling": ceiling,
+        "effective_limit": cap,
         "in_flight": in_flight,
     }
 
