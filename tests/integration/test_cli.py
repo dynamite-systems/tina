@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 import tina
 from tina import cli, config, control, executors, harness, log, sources, verify
 from tina.config import Config, TrackConfig
+from tina.credentials import CredentialError
 from tina.models import OutcomeReport, OutcomeStatus, WorkItem
 from tina.sources.base import ClaimPrognosis, Source
 
@@ -1229,9 +1230,6 @@ def test_a_lost_claim_exits_no_action_needed(project: Path, records: io.StringIO
 
 # --- post-claim failures: recorded, written back per policy, still nonzero ---
 
-# The real verifier, bound before the autouse fixture swaps it for an offline one.
-REAL_VERIFY = verify.verify
-
 
 def test_a_missing_skill_fails_before_the_claim(
     project: Path, wired: tuple[FakeSource, FakeExecutor]
@@ -1281,7 +1279,7 @@ def test_an_undecodable_outcome_after_the_claim_is_recorded_and_exits_nonzero(
         assert source.annotations == source.blocked == []
 
 
-def test_a_failing_token_helper_during_verification_keeps_the_agent_report(
+def test_a_verifier_error_keeps_the_agent_report(
     annotating: Path,
     wired: tuple[FakeSource, FakeExecutor],
     monkeypatch: pytest.MonkeyPatch,
@@ -1296,15 +1294,11 @@ def test_a_failing_token_helper_during_verification_keeps_the_agent_report(
             "artifacts": [{"kind": "github:pr", "url": pr}],
         },
     )
-    monkeypatch.setenv(
-        "GITHUB_TOKEN_COMMAND", shlex.join([sys.executable, "-c", "raise SystemExit(3)"])
-    )
-    unauthorized = httpx.MockTransport(lambda request: httpx.Response(401))
-    monkeypatch.setattr(
-        verify,
-        "verify",
-        lambda report, client=None: REAL_VERIFY(report, httpx.Client(transport=unauthorized)),
-    )
+
+    def broken_verify(report: OutcomeReport, client: httpx.Client | None = None) -> OutcomeReport:
+        raise CredentialError("GITHUB_TOKEN_COMMAND: helper exited 3")
+
+    monkeypatch.setattr(verify, "verify", broken_verify)
 
     result = runner.invoke(cli.app, [*RUN_ARGV, "--config", str(annotating)])
 
@@ -1320,7 +1314,8 @@ def test_a_failing_token_helper_during_verification_keeps_the_agent_report(
     assert error["report"]["artifacts"][0]["url"] == pr
     assert error["report"]["verified"] is None, "verification never reached a verdict"
     assert [key for key, _ in source.annotations] == ["VUL-1"]
-    assert "opened a PR" in source.annotations[0][1]
+    assert "verifying the agent's report" in source.annotations[0][1]
+    assert "GITHUB_TOKEN_COMMAND" not in source.annotations[0][1]
     assert source.blocked == ["VUL-1"]
 
 

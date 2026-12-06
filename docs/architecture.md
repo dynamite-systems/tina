@@ -104,9 +104,10 @@ Queue and sweep runs use the same lifecycle:
    preserve the report's outcome/details/artifacts and set `verified=False`.
 
 Dry runs and early exits invoke none of these callbacks. Exceptions from custom
-callbacks propagate, skip remaining steps (including the record and write-back),
-and still clean up the temporary workspace. A claim already made is not rolled
-back. The default capture remains best-effort and logs its own failures (§12).
+callbacks propagate, skip the normal record and outcome write-back, and still
+clean up the temporary workspace. After a claim the worker first logs a `run
+error` record and applies `on_failure` (see Lifecycle write-back). A claim
+already made is not rolled back. The default capture remains best-effort and logs its own failures (§12).
 
 These callbacks provide no isolation of users, secrets, network access or child
 processes. Custom execution owns process cleanup, including descendants, before

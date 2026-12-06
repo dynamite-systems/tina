@@ -734,10 +734,6 @@ def run_item(
         _preview_run(config, track, source, item, started, query)
         return None
 
-    # Preflight, before any tracker write: a skill that cannot be read fails
-    # now, rather than after the claim has made the item invisible to dispatch.
-    prompt.read_skill(config.track_dir(track))
-
     executor = executor or executors.build(config)
     run_url = executor.run_url()
 
@@ -758,6 +754,7 @@ def run_item(
             run_url=run_url,
         )
 
+    prompt.read_skill(config.track_dir(track))
     if (track.claim != "none" or track.handoff_label) and not source.claim(item):
         logger.info("already claimed", extra={"track": track.name, "item": item.id})
         return _record(
@@ -1047,25 +1044,19 @@ def _run_error(
     if track.on_failure != "annotate":
         return
     try:
-        source.annotate(item, _error_comment(stage, report, run_url))
+        source.annotate(item, _error_comment(stage, run_url))
         source.block(item)
     except Exception as write_back:
         logger.warning("write-back failed", extra={"item": item.id, "error": str(write_back)})
 
 
-def _error_comment(stage: str, report: OutcomeReport | None, run_url: str | None) -> str:
+def _error_comment(stage: str, run_url: str | None) -> str:
     """Like `_failure_comment`, for a run that ended in an error rather than an
-    outcome. The error text itself stays in the logs: it can carry helper
-    output that does not belong on a ticket."""
+    outcome. The error and the agent's report stay in the logs."""
     where = "verifying the agent's report" if stage == "verify" else "running the agent"
     lines = [
         f"Automated run stopped with an error while {where}; blocking this item from re-dispatch."
     ]
-    if report is not None and report.details:
-        details = report.details
-        if len(details) > _DETAILS_LIMIT:
-            details = details[:_DETAILS_LIMIT] + "…"
-        lines.append(f"The agent reported {report.outcome}: {details}")
     if run_url:
         lines.append(f"Run logs: {run_url}")
     return "\n\n".join(lines)
