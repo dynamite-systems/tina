@@ -3472,14 +3472,17 @@ def test_a_track_past_its_deadline_is_counted_failed(
             ["vul", "bug"],
             sources={"vul": stuck, "bug": FakeSource(items("BUG-1"))},
             executor=executor,
-            deadline=0.2,
+            deadline=1.0,
         )
     finally:
         stuck.release.set()
+    for thread in threading.enumerate():
+        if thread.name == "dispatch-vul":
+            thread.join(5)
 
     assert failed == ["vul"]
-    assert ("bug", "BUG-1") in executor.enqueued
-    assert "did not finish within 0.2s" in records.getvalue()
+    assert executor.enqueued == [("bug", "BUG-1")], "the abandoned track enqueues nothing"
+    assert "did not finish within 1s" in records.getvalue()
 
 
 def test_dispatch_paces_the_query_by_source(project: Path) -> None:

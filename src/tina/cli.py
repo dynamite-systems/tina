@@ -344,7 +344,7 @@ def dispatch_track(
 
     `policy` is the control policy already read for this call, when a caller
     dispatching several tracks read it once for all of them. `pace`, when
-    given, is called with the track's source name before the query runs.
+    given, is called with the track's source name right before the query.
     """
     track = config.track(track_name)
     _require_enabled(config, track)
@@ -361,9 +361,9 @@ def dispatch_track(
     effective, limit_origin = _effective_limit(limit, track, policy)
     source = source or sources.build(track, config=config)
     query = _query_for(track, source)
-    if pace is not None:
-        pace(track.source or "")
     if dry_run:
+        if pace is not None:
+            pace(track.source or "")
         _preview(config, track, source.query(query), limit, effective, limit_origin, policy)
         return
 
@@ -371,6 +371,8 @@ def dispatch_track(
     in_flight = executor.running(track.name)
     cap, cap_origin = _governed(governor, track.name, effective, len(in_flight), limit_origin)
     budget = max(0, cap - len(in_flight))
+    if pace is not None:
+        pace(track.source or "")
     items = source.query(query)
     logger.info(
         "dispatching",
@@ -433,8 +435,8 @@ def dispatch_tracks(
     handling and `deadline`. A track that raises — a disabled or unknown one
     included — or overruns its deadline logs one error record naming it and the
     rest carry on; the caller decides what a nonempty result means. An
-    overrunning track's thread is abandoned, not stopped: it holds no slot and
-    does not keep the process alive.
+    overrunning track's thread is abandoned, not stopped: it holds no slot,
+    does not keep the process alive, and enqueues nothing more.
 
     Queries to one source are spaced `pacing[source]` seconds apart across
     all tracks, so tracks sharing a token stay inside its search limit.
@@ -448,13 +450,13 @@ def dispatch_tracks(
     pacer = _Pacer(pacing)
     given = sources or {}
 
-    def one(name: str) -> None:
+    def one(name: str, cancelled: threading.Event) -> None:
         dispatch_track(
             config,
             name,
             limit,
             source=given.get(name),
-            executor=executor,
+            executor=_Cancellable(config, executor, cancelled),
             dry_run=dry_run,
             governor=governor,
             policy=policy,
@@ -469,22 +471,27 @@ def dispatch_tracks(
 
 
 def _isolated(
-    names: list[str], work: Callable[[str], None], concurrency: int, deadline: float
+    names: list[str],
+    work: Callable[[str, threading.Event], None],
+    concurrency: int,
+    deadline: float,
 ) -> set[str]:
-    """Run `work(name)` per name, at most `concurrency` at once, each bounded
-    by `deadline` seconds. Returns the names that raised or overran.
+    """Run `work(name, cancelled)` per name, at most `concurrency` at once, each
+    bounded by `deadline` seconds. Returns the names that raised or overran.
 
     The threads are daemons, so a track stuck past its deadline cannot hold
-    the process open after every other track is done.
+    the process open after every other track is done. Its `cancelled` event is
+    set when the deadline passes.
     """
     done: queue.Queue[tuple[str, Exception | None]] = queue.Queue()
     pending = deque(names)
     running: dict[str, float] = {}
+    cancels: dict[str, threading.Event] = {}
     failed: set[str] = set()
 
     def target(name: str) -> None:
         try:
-            work(name)
+            work(name, cancels[name])
         except Exception as exc:
             done.put((name, exc))
         else:
@@ -494,6 +501,7 @@ def _isolated(
         while pending and len(running) < max(concurrency, 1):
             name = pending.popleft()
             running[name] = time.monotonic() + deadline
+            cancels[name] = threading.Event()
             threading.Thread(
                 target=target, args=(name,), name=f"dispatch-{name}", daemon=True
             ).start()
@@ -503,6 +511,7 @@ def _isolated(
             now = time.monotonic()
             for name, due in list(running.items()):
                 if due <= now:
+                    cancels[name].set()
                     del running[name]
                     failed.add(name)
                     _track_failed(
@@ -530,6 +539,33 @@ def _track_failed(name: str, exc: Exception) -> None:
         output.error(message, exc.cause, exc.fix)
     else:
         output.error(f"track {name!r}: {message}")
+
+
+class _Cancellable:
+    """The executor for one track of a multi-track dispatch. Refuses to enqueue
+    once the track's deadline has passed, and builds the configured executor
+    only on first use, so a dry run never constructs one."""
+
+    def __init__(self, config: Config, executor: Executor | None, cancelled: threading.Event):
+        self._config = config
+        self._executor = executor
+        self._cancelled = cancelled
+
+    def _real(self) -> Executor:
+        if self._executor is None:
+            self._executor = executors.build(self._config)
+        return self._executor
+
+    def enqueue(self, track: str, item_id: str | None = None) -> None:
+        if self._cancelled.is_set():
+            raise TinaError(f"track {track!r} passed its deadline; not enqueueing")
+        self._real().enqueue(track, item_id)
+
+    def run_url(self) -> str | None:
+        return self._real().run_url()
+
+    def running(self, track: str) -> list[str]:
+        return self._real().running(track)
 
 
 class _Pacer:
