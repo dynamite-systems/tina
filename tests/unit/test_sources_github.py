@@ -233,6 +233,16 @@ def test_a_search_result_names_its_repository_case_insensitively() -> None:
     assert [i.id for i in source(handler).query("repo:acme/api")] == ["acme/api#42"]
 
 
+def test_an_owner_named_repos_is_read_from_the_repository_url() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": [issue(repo="repos/widget")]})
+
+    github = GitHubSource(
+        repo="repos/widget", client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    assert [i.id for i in github.query("repo:repos/widget")] == ["repos/widget#42"]
+
+
 def test_a_github_enterprise_repository_url_is_understood() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         payload = issue()

@@ -13,6 +13,7 @@ import re
 import time
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import AnyHttpUrl, BaseModel, Field, model_validator
@@ -294,9 +295,13 @@ class GitHubSource:
         `_to_item` names an item by the track's repo, so a foreign result would
         otherwise become a same-number issue here — claimed and written to in
         the wrong place. A result that does not say where it lives cannot be
-        told apart from one that does not belong, so it is refused too.
+        told apart from one that does not belong, so it is refused too. The
+        URL's path is compared below the API base's own path, so a GHES base
+        path and an owner named `repos` both read correctly.
         """
-        repo = (issue.repository_url or "").rpartition("/repos/")[2]
+        prefix = urlsplit(self.api_base).path.rstrip("/")
+        path = urlsplit(issue.repository_url or "").path
+        repo = path.removeprefix(f"{prefix}/repos/") if path.startswith(f"{prefix}/repos/") else ""
         if repo.lower() != self.repo.lower():
             raise SourceError(
                 f"github: search returned {repo or 'an issue with no repository'}"
