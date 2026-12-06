@@ -115,9 +115,9 @@ _JIRA_VALUE = re.compile(r"^[A-Za-z0-9 _\-'&.:/]+$")
 _GITHUB_REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
 # Quoted values (status, labels) refuse the quote, the backslash that escapes
 # it, and control characters; spaces and other punctuation are legitimate.
-_JIRA_STATUS = re.compile(r'^[^"\\\s][^"\\\x00-\x1f\x7f]*$')
-_GITHUB_LABEL = re.compile(r'^[^"\\\s][^"\\\x00-\x1f\x7f]*$')
-_JIRA_LABEL = re.compile(r'^[^"\\\s\x00-\x1f\x7f]+$')
+_GITHUB_LABEL = re.compile(r'^[^"\\\s\x00-\x1f\x7f-\x9f][^"\\\x00-\x1f\x7f-\x9f]*$')
+_JIRA_STATUS = _GITHUB_LABEL
+_JIRA_LABEL = re.compile(r'^[^"\\\s\x00-\x1f\x7f-\x9f]+$')
 
 _GITHUB_LABEL_RULE = (
     "may not contain quotes, backslashes, or control characters, or start with whitespace"
@@ -394,19 +394,6 @@ class TrackConfig(BaseModel):
             if not _GITHUB_LABEL.fullmatch(label):
                 raise ValueError(f"label {label!r} {_GITHUB_LABEL_RULE}")
         return value
-
-    @model_validator(mode="after")
-    def _check_lifecycle_labels(self) -> TrackConfig:
-        # The query builders quote these, by the rules of the track's source.
-        for key in ("blocked_label", "claim_label"):
-            label = getattr(self, key)
-            if label is None or self.source is None:
-                continue
-            if self.source == "jira" and not _JIRA_LABEL.fullmatch(label):
-                raise ValueError(f"{key} {label!r} must be one Jira label: {_JIRA_LABEL_RULE}")
-            if self.source == "github" and not _GITHUB_LABEL.fullmatch(label):
-                raise ValueError(f"{key} {label!r} {_GITHUB_LABEL_RULE}")
-        return self
 
     @model_validator(mode="after")
     def _check_claim_policy(self) -> TrackConfig:
@@ -709,6 +696,16 @@ def _check_source_keys(
             f"{where}: options only applies to a connector; source {track.source!r} is built in",
             fix=f"Add a [sources.{track.source}] table with a command, or move the keys up.",
         )
+    for key in ("blocked_label", "claim_label"):
+        label = getattr(track, key)
+        if label is None:
+            continue
+        if track.source == "jira" and not _JIRA_LABEL.fullmatch(label):
+            raise ConfigError(
+                f"{where}: {key} {label!r} must be one Jira label: {_JIRA_LABEL_RULE}"
+            )
+        if track.source == "github" and not _GITHUB_LABEL.fullmatch(label):
+            raise ConfigError(f"{where}: {key} {label!r} {_GITHUB_LABEL_RULE}")
     if track.source == "jira":
         stray = sorted(set(_GITHUB_QUERY_KEYS) & given)
         if stray:

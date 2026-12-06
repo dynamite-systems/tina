@@ -672,6 +672,8 @@ def test_interpolated_jira_values_are_validated(tmp_path: Path, snippet: str, me
         "back\\slash",
         "line\nbreak",
         "nul\x00byte",
+        "\x00leading",
+        "c1\x85control",
         " padded",
     ],
 )
@@ -1117,6 +1119,16 @@ def test_built_in_keys_are_refused_on_a_connector_track(tmp_path: Path) -> None:
     text = CONNECTED.replace('claim_label = "taken"', 'claim_label = "taken"\nrepo = "a/b"')
     with pytest.raises(config.ConfigError, match="repo are built-in source keys"):
         config.load(write(tmp_path, text))
+
+
+def test_a_connector_named_like_a_built_in_takes_its_own_label_rules(tmp_path: Path) -> None:
+    text = (
+        CONNECTED.replace("[sources.acme]", "[sources.jira]")
+        .replace('source = "acme"', 'source = "jira"')
+        .replace('claim_label = "taken"', 'claim_label = "taken by bot"')
+    )
+
+    assert config.load(write(tmp_path, text)).track("bug").claim_label == "taken by bot"
 
 
 def test_options_are_refused_on_a_built_in_source(tmp_path: Path) -> None:
