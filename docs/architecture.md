@@ -104,9 +104,10 @@ Queue and sweep runs use the same lifecycle:
    preserve the report's outcome/details/artifacts and set `verified=False`.
 
 Dry runs and early exits invoke none of these callbacks. Exceptions from custom
-callbacks propagate, skip remaining steps (including the record and write-back),
-and still clean up the temporary workspace. A claim already made is not rolled
-back. The default capture remains best-effort and logs its own failures (§12).
+callbacks propagate, skip the normal record and outcome write-back, and still
+clean up the temporary workspace. After a claim the worker first logs a `run
+error` record and applies `on_failure` (see Lifecycle write-back). A claim
+already made is not rolled back. The default capture remains best-effort and logs its own failures (§12).
 
 These callbacks provide no isolation of users, secrets, network access or child
 processes. Custom execution owns process cleanup, including descendants, before
@@ -762,7 +763,15 @@ activity in the logs. Per track, `on_failure` decides:
   workflow state they already watch.
 
 It triggers on *effective* status: `failed`, `needs_human`, and `resolved`
-that failed verification. Clean outcomes write nothing. The track query has to
+that failed verification. Clean outcomes write nothing.
+
+A worker that claimed an item and then fails itself — the outcome file cannot
+be decoded, a verification token helper fails — has no outcome to record. It
+logs a `run error` record instead (track, item, the stage that failed, the
+error, and the agent's report as written, if there is one, with `verified`
+unset), applies the same `on_failure` policy, and exits nonzero: a Tina
+failure, not an agent outcome. Failures that need no claim to detect, such as
+a missing track skill, are checked before the claim. The track query has to
 exclude the marker itself; Tina never rewrites queries. Writing about the run
 is lifecycle, the same category as claiming, not a result — the line is drawn
 in [ADR-013](adr/013-lifecycle-write-back-is-not-result-writing.md).
