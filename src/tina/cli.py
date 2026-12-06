@@ -345,25 +345,29 @@ def dispatch_track(
     )
     running = set(in_flight)
     launched = 0
-    for item in items:
-        if launched >= budget:
-            break
-        if item.id in running:
-            logger.info("already in flight", extra=_item_fields(track.name, item, config.executor))
-            continue
-        executor.enqueue(track.name, item.id)
-        logger.info("enqueued", extra=_item_fields(track.name, item, config.executor))
-        launched += 1
-    _report_to_governor(
-        governor,
-        track.name,
-        ceiling=effective,
-        cap=cap,
-        in_flight=len(in_flight),
-        budget=budget,
-        matched=len(items),
-        launched=launched,
-    )
+    try:
+        for item in items:
+            if launched >= budget:
+                break
+            if item.id in running:
+                logger.info(
+                    "already in flight", extra=_item_fields(track.name, item, config.executor)
+                )
+                continue
+            executor.enqueue(track.name, item.id)
+            logger.info("enqueued", extra=_item_fields(track.name, item, config.executor))
+            launched += 1
+    finally:
+        _report_to_governor(
+            governor,
+            track.name,
+            ceiling=effective,
+            cap=cap,
+            in_flight=len(in_flight),
+            budget=budget,
+            matched=len(items),
+            launched=launched,
+        )
 
 
 def _governed(

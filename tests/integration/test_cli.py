@@ -2983,6 +2983,32 @@ class FakeGovernor:
         self.recorded.append({"track": track, **facts})
 
 
+def test_a_governor_hears_of_the_workers_launched_before_one_failed(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed local worker ends the cycle, but the governor still learns what it did."""
+    exits = iter([0, 17])
+    real_run = subprocess.run
+
+    def worker(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        return real_run([sys.executable, "-c", f"raise SystemExit({next(exits)})"], **kwargs)
+
+    monkeypatch.setattr(executors.local.subprocess, "run", worker)
+    governor = FakeGovernor(cap=None)
+
+    with pytest.raises(executors.ExecutorError, match="item VUL-2 exited with code 17"):
+        cli.dispatch_track(
+            config.load(project),
+            "vul",
+            3,
+            source=FakeSource(items("VUL-1", "VUL-2", "VUL-3")),
+            executor=executors.LocalExecutor(project / "tina.toml"),
+            governor=governor,
+        )
+
+    assert [facts["launched"] for facts in governor.recorded] == [1]
+
+
 def test_a_governor_lowers_the_cap_and_learns_what_happened(
     project: Path, records: io.StringIO
 ) -> None:
