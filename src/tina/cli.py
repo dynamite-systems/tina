@@ -40,7 +40,7 @@ from tina.execution import Capture, Runner, Verifier
 from tina.executors.base import Executor
 from tina.governor import Governor
 from tina.models import SWEEP_ITEM, OutcomeReport, OutcomeStatus, RunRecord, WorkItem
-from tina.sources.base import Source
+from tina.sources.base import Source, count_label, is_truncated
 
 #: Where the config is when no `--config` is given: `TINA_CONFIG`, else
 #: `tina.toml` in the working directory. One image, mounted anywhere.
@@ -622,7 +622,7 @@ def _preview(
             "would enqueue",
             extra=_item_fields(track.name, item, config.executor) | {"dry_run": True},
         )
-    output.dry_run_footer(f"{len(items)} items matched (limit {effective}).")
+    output.dry_run_footer(f"{count_label(items)} items matched (limit {effective}).")
 
 
 def status_track(config: Config, track_name: str, source: Source | None = None) -> None:
@@ -642,14 +642,22 @@ def status_track(config: Config, track_name: str, source: Source | None = None) 
     source = source or sources.build(track, config=config)
     query = _query_for(track, source)
 
-    unclaimed = len(source.query(query))
-    in_flight = len(source.claimed(query))
+    unclaimed = source.query(query)
+    in_flight = source.claimed(query)
 
     logger.info(
         "status",
-        extra={"track": track.name, "matched": unclaimed, "in_flight": in_flight},
+        extra={
+            "track": track.name,
+            "matched": len(unclaimed),
+            "in_flight": len(in_flight),
+            "truncated": is_truncated(unclaimed) or is_truncated(in_flight),
+        },
     )
-    output.counts(f"Track {track.name}", {"unclaimed": unclaimed, "in flight": in_flight})
+    output.counts(
+        f"Track {track.name}",
+        {"unclaimed": count_label(unclaimed), "in flight": count_label(in_flight)},
+    )
 
 
 def run_item(

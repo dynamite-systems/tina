@@ -9,7 +9,7 @@ import pytest
 
 from tina.models import WorkItem
 from tina.query import jira_query
-from tina.sources.base import SourceError
+from tina.sources.base import SourceError, is_truncated
 from tina.sources.jira import SEARCH_PATH, JiraSource, render_adf
 
 BASE = "https://acme.atlassian.net"
@@ -71,6 +71,86 @@ def test_query_returns_normalized_items() -> None:
     assert items[0].description.strip() == "Bump libfoo."
     assert str(items[0].url) == f"{BASE}/browse/VUL-1"
     assert items[0].raw["key"] == "VUL-1"
+
+
+def test_query_follows_the_next_page_token() -> None:
+    """The enhanced search pages by token; `isLast: false` means there is more."""
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "nextPageToken" not in body:
+            page = [issue(f"VUL-{n}") for n in range(1, 101)]
+            return httpx.Response(
+                200, json={"issues": page, "isLast": False, "nextPageToken": "t2"}
+            )
+        return httpx.Response(200, json={"issues": [issue("VUL-101")], "isLast": True})
+
+    items = source(handler).query("project = VUL")
+
+    assert [body.get("nextPageToken") for body in bodies] == [None, "t2"]
+    assert len(items) == 101
+    assert items[-1].id == "VUL-101"
+    assert is_truncated(items) is False
+
+
+def test_a_token_without_is_last_is_followed() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "nextPageToken" not in json.loads(request.content):
+            return httpx.Response(200, json={"issues": [issue("VUL-1")], "nextPageToken": "t2"})
+        return httpx.Response(200, json={"issues": [issue("VUL-2")], "isLast": True})
+
+    items = source(handler).query("project = VUL")
+
+    assert [item.id for item in items] == ["VUL-1", "VUL-2"]
+    assert is_truncated(items) is False
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        {"issues": [], "isLast": False, "nextPageToken": "t2"},
+        {"issues": [issue("VUL-2")], "isLast": False, "nextPageToken": "t2"},
+        {"issues": [issue("VUL-2")], "isLast": False},
+    ],
+)
+def test_a_page_that_cannot_continue_stops_and_says_so(page: dict[str, Any]) -> None:
+    """An empty page, a repeated token, or no token on a page that is not last
+    ends the paging instead of looping, and the count is a floor."""
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(len(calls))
+        if "nextPageToken" not in json.loads(request.content):
+            return httpx.Response(
+                200, json={"issues": [issue("VUL-1")], "isLast": False, "nextPageToken": "t2"}
+            )
+        return httpx.Response(200, json=page)
+
+    items = source(handler).query("project = VUL")
+
+    assert len(calls) == 2
+    assert is_truncated(items) is True
+
+
+def test_query_stops_at_the_ceiling_and_says_so() -> None:
+    """A backlog that never ends is bounded, and the count reports a floor."""
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(len(calls))
+        start = len(calls) * 100
+        page = [issue(f"VUL-{start + n}") for n in range(100)]
+        return httpx.Response(
+            200, json={"issues": page, "isLast": False, "nextPageToken": f"t{len(calls)}"}
+        )
+
+    items = source(handler).query("project = VUL")
+
+    assert len(calls) == 10
+    assert len(items) == 1000
+    assert is_truncated(items) is True
 
 
 def test_get_fetches_one_issue() -> None:

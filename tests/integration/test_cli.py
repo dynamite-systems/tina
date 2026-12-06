@@ -25,7 +25,7 @@ from tina import cli, config, control, executors, harness, log, sources, verify
 from tina.config import Config, TrackConfig
 from tina.credentials import CredentialError
 from tina.models import OutcomeReport, OutcomeStatus, WorkItem
-from tina.sources.base import ClaimPrognosis, Source
+from tina.sources.base import ClaimPrognosis, Matches, Source
 
 # The one URL the stubbed verifier considers real.
 GOOD_ARTIFACT = "https://example.test/pr/1"
@@ -81,7 +81,7 @@ class FakeSource:
 
     def query(self, q: str) -> list[WorkItem]:
         self.queried = q
-        return list(self.items)
+        return self.items
 
     def matches(self, item_id: str, q: str) -> bool:
         self.rechecked.append((item_id, q))
@@ -537,6 +537,44 @@ def test_an_in_flight_item_is_skipped_and_named(project: Path, records: io.Strin
         line for line in json_lines(records.getvalue()) if line["message"] == "already in flight"
     ]
     assert [line["item"] for line in skipped] == ["VUL-2"]
+
+
+def test_dispatch_reaches_past_a_first_page_that_is_all_in_flight(
+    project: Path, records: io.StringIO
+) -> None:
+    """The real adapter over a two-page search: page one's 100 issues all have
+    workers, so the 50 free slots of a 150 ceiling must come from page two."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params.get("page", "1"))
+        numbers = range(1, 101) if page == 1 else range(101, 201)
+        headers = {"Link": '<https://api.github.com/search/issues?page=2>; rel="next"'}
+        return httpx.Response(
+            200,
+            headers=headers if page == 1 else {},
+            json={
+                "total_count": 200,
+                "items": [
+                    {"number": n, "repository_url": "https://api.github.com/repos/acme/api"}
+                    for n in numbers
+                ],
+            },
+        )
+
+    source = sources.GitHubSource(
+        repo="acme/api",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        bot_login="tina[bot]",
+    )
+    executor = FakeExecutor(in_flight=[f"acme/api#{n}" for n in range(1, 101)])
+
+    cli.dispatch_track(config.load(project), "vul", 150, source=source, executor=executor)
+
+    assert executor.enqueued == [("vul", f"acme/api#{n}") for n in range(101, 151)]
+    record = next(
+        line for line in json_lines(records.getvalue()) if line["message"] == "dispatching"
+    )
+    assert (record["budget"], record["matched"]) == (50, 200)
 
 
 def test_a_spent_budget_enqueues_nothing(project: Path, records: io.StringIO) -> None:
@@ -2627,12 +2665,51 @@ def test_status_logs_one_line_with_dispatchs_field_names(
 
     assert result.exit_code == 0
     assert len(lines) == 1
-    assert set(lines[0]) == {"ts", "level", "logger", "message", "track", "matched", "in_flight"}
+    assert set(lines[0]) == {
+        "ts",
+        "level",
+        "logger",
+        "message",
+        "track",
+        "matched",
+        "in_flight",
+        "truncated",
+    }
     assert lines[0]["message"] == "status"
     assert (lines[0]["track"], lines[0]["matched"], lines[0]["in_flight"]) == ("vul", 2, 1)
     assert "dry_run" not in lines[0], "status has no such mode"
     assert (source.queried, source.claimed_query) == ("project = VUL", "project = VUL")
     assert "Track vul" not in result.stdout, "the summary is prose; stdout stays JSON"
+
+
+def test_status_reports_a_truncated_count_as_a_floor(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A search that stopped at the adapter's ceiling is not an exact total."""
+    wire(
+        monkeypatch,
+        FakeSource(Matches(items("VUL-1", "VUL-2"), truncated=True), held=items("VUL-7")),
+    )
+
+    result = runner.invoke(cli.app, ["status", "--track", "vul", "--config", str(project)])
+
+    assert result.exit_code == 0
+    assert "  unclaimed: 2+" in plain(result.stderr)
+    assert "  in flight: 1" in plain(result.stderr)
+    assert last_record(result.stdout)["truncated"] is True
+
+
+def test_a_dry_run_reports_a_truncated_count_as_a_floor(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wire(monkeypatch, FakeSource(Matches(items("VUL-1", "VUL-2"), truncated=True)))
+
+    result = runner.invoke(
+        cli.app, ["dispatch", "--track", "vul", "--config", str(project), "--dry-run"]
+    )
+
+    assert result.exit_code == 0
+    assert "2+ items matched" in plain(result.stderr)
 
 
 def test_status_never_claims(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:

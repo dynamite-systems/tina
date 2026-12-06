@@ -21,12 +21,15 @@ from tina.log import get_logger
 from tina.models import WorkItem
 from tina.query import ORDER_BY
 from tina.sources.base import (
+    MAX_RESULTS,
     ClaimPrognosis,
+    Matches,
     RetryRule,
     SourceError,
     parse_payload,
     require_env,
     send_with_retry,
+    unique,
 )
 
 log = get_logger(__name__)
@@ -60,6 +63,7 @@ class SearchRequest(BaseModel):
     jql: str
     max_results: int = Field(default=100, serialization_alias="maxResults")
     fields: list[str] = Field(default=FIELDS)
+    next_page_token: str | None = Field(default=None, serialization_alias="nextPageToken")
 
 
 class User(BaseModel):
@@ -102,6 +106,9 @@ class Issue(BaseModel):
 
 class SearchResult(BaseModel):
     issues: list[Issue] = Field(default_factory=list)
+    #: Absent, with no token, on a response that does not page.
+    is_last: bool | None = Field(default=None, alias="isLast")
+    next_page_token: str | None = Field(default=None, alias="nextPageToken")
 
 
 class Transition(BaseModel):
@@ -199,10 +206,29 @@ class JiraSource:
         return self.bot_account_id
 
     def query(self, q: str) -> list[WorkItem]:
+        """Page through the search by `nextPageToken` until `isLast`.
+
+        Bounded at `MAX_RESULTS`, the same ceiling as GitHub. A token is
+        followed unless the page says it is the last; an empty page or a
+        repeated token stops the paging. A page still pending then marks the
+        result truncated.
+        """
+        items: list[WorkItem] = []
         request = SearchRequest(jql=q)
-        response = self._request("POST", SEARCH_PATH, json=request.model_dump(by_alias=True))
-        result = parse_payload(SearchResult, response, "jira", SEARCH_PATH)
-        return [self._to_item(issue) for issue in result.issues]
+        while True:
+            body = request.model_dump(by_alias=True, exclude_none=True)
+            response = self._request("POST", SEARCH_PATH, json=body)
+            result = parse_payload(SearchResult, response, "jira", SEARCH_PATH)
+            items.extend(self._to_item(issue) for issue in result.issues)
+            token = result.next_page_token
+            pending = result.is_last is False or (bool(token) and result.is_last is None)
+            more = pending and bool(token) and bool(result.issues)
+            if not more or token == request.next_page_token or len(items) >= MAX_RESULTS:
+                break
+            request.next_page_token = token
+        items = unique(items)
+        truncated = pending or len(items) > MAX_RESULTS
+        return Matches(items[:MAX_RESULTS], truncated=truncated)
 
     def get(self, item_id: str) -> WorkItem:
         return self._to_item(self._issue(item_id))
