@@ -1225,6 +1225,97 @@ def test_run_injected_hook_exceptions_propagate_and_clean_workspace(
         assert source.blocked == ["VUL-1"]
 
 
+@pytest.mark.parametrize(
+    ("failure", "outcome", "status", "details"),
+    [
+        (None, OutcomeStatus.RESOLVED, OutcomeStatus.RESOLVED, "opened a PR"),
+        (None, OutcomeStatus.NEEDS_HUMAN, OutcomeStatus.NEEDS_HUMAN, "opened a PR"),
+        (None, OutcomeStatus.FAILED, OutcomeStatus.FAILED, "opened a PR"),
+        (
+            "runner",
+            OutcomeStatus.RESOLVED,
+            OutcomeStatus.FAILED,
+            "run stopped with an error while running the agent",
+        ),
+        (
+            "verifier",
+            OutcomeStatus.RESOLVED,
+            OutcomeStatus.FAILED,
+            "run stopped with an error while verifying the agent's report",
+        ),
+    ],
+)
+@pytest.mark.parametrize("hook_fails", [False, True])
+def test_run_post_run_sees_every_claimed_run_once(
+    annotating: Path,
+    records: io.StringIO,
+    failure: str | None,
+    outcome: OutcomeStatus,
+    status: OutcomeStatus,
+    details: str,
+    hook_fails: bool,
+) -> None:
+    source = FakeSource(items("VUL-1"))
+    seen: list[tuple[str, str, OutcomeStatus, str, int]] = []
+    error = RuntimeError("callback failed")
+
+    def run_agent(
+        selected: config.HarnessConfig,
+        text: str,
+        workdir: Path,
+        *,
+        model: str | None,
+        env: dict[str, str] | None,
+    ) -> harness.HarnessResult:
+        if failure == "runner":
+            raise error
+        return harness.HarnessResult(OutcomeReport(outcome=outcome, details="opened a PR"), 0)
+
+    def verifier(report: OutcomeReport) -> OutcomeReport:
+        if failure == "verifier":
+            raise error
+        return report
+
+    def post_run(track: TrackConfig, item: WorkItem, record: Any) -> None:
+        seen.append(
+            (
+                track.name,
+                item.id,
+                record.effective_status,
+                record.report.details,
+                len(source.annotations),
+            )
+        )
+        if hook_fails:
+            raise ValueError("hook broke")
+
+    def invoke() -> Any:
+        return cli.run_item(
+            config.load(annotating),
+            "vul",
+            "VUL-1",
+            source=source,
+            runner=run_agent,
+            capture=lambda *args: None,
+            verifier=verifier,
+            post_run=post_run,
+        )
+
+    if failure is None:
+        record = invoke()
+        assert record.effective_status == status
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            invoke()
+        assert caught.value is error
+    written = 0 if status == OutcomeStatus.RESOLVED else 1
+    assert seen == [("vul", "VUL-1", status, details, written)]
+    warnings = [
+        line for line in json_lines(records.getvalue()) if line["message"] == "post-run hook failed"
+    ]
+    assert [w["error"] for w in warnings] == (["ValueError: hook broke"] if hook_fails else [])
+
+
 @pytest.mark.parametrize("early", ["dry", "ineligible", "claim", "disabled", "missing-item"])
 def test_run_early_returns_call_no_injected_hooks(project: Path, early: str) -> None:
     if early == "disabled":
@@ -1244,6 +1335,7 @@ def test_run_early_returns_call_no_injected_hooks(project: Path, early: str) -> 
             runner=forbidden,
             capture=forbidden,
             verifier=forbidden,
+            post_run=forbidden,
         )
 
     if early in {"disabled", "missing-item"}:
@@ -1281,6 +1373,7 @@ def test_run_sweep_early_returns_call_no_injected_hooks(
             runner=forbidden,
             capture=forbidden,
             verifier=forbidden,
+            post_run=forbidden,
         )
 
     if early == "dry":

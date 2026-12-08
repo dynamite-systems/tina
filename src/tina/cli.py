@@ -39,7 +39,7 @@ from tina import validate as admission
 from tina.config import Config, ConfigError, TrackConfig
 from tina.config import load as load_config
 from tina.errors import TinaError
-from tina.execution import Capture, Runner, Verifier
+from tina.execution import Capture, PostRun, Runner, Verifier
 from tina.executors.base import Executor
 from tina.governor import Governor
 from tina.models import SWEEP_ITEM, OutcomeReport, OutcomeStatus, RunRecord, WorkItem
@@ -933,6 +933,7 @@ def run_item(
     runner: Runner | None = None,
     verifier: Verifier | None = None,
     capture: Capture | None = None,
+    post_run: PostRun | None = None,
 ) -> RunRecord | None:
     """Claim one item, run the agent once, verify, record.
 
@@ -952,6 +953,12 @@ def run_item(
     and `harness.capture`. The runner and capture run inside the temporary
     workspace; verification follows its cleanup, before recording and write-back.
     No callback runs on a preview or an early return. Callback exceptions propagate.
+
+    `post_run` has no default. When given, it runs once for every queue run
+    that claimed its item, after the record and write-back, with the record —
+    or, for a run error, a `failed` record standing in for it. It is
+    best-effort like write-back: an exception from it is logged and never
+    changes the outcome or replaces a run error.
 
     A failure after a successful claim is still a Tina failure and still raises,
     but first leaves a `run error` record and applies `on_failure` to the item
@@ -1046,7 +1053,7 @@ def run_item(
             result = runner(harness_config, text, workdir, model=track.model, env=track.env)
             capture(result.session_dir, config.artifacts_path(), item.id)
     except Exception as exc:
-        _run_error(track, source, item, "agent", exc, None, None, started, run_url)
+        _run_error(track, source, item, "agent", exc, None, None, started, run_url, post_run)
         raise
 
     try:
@@ -1058,12 +1065,36 @@ def run_item(
             report = verify.verify(result.report)
     except Exception as exc:
         _run_error(
-            track, source, item, "verify", exc, result.report, result.exit_code, started, run_url
+            track,
+            source,
+            item,
+            "verify",
+            exc,
+            result.report,
+            result.exit_code,
+            started,
+            run_url,
+            post_run,
         )
         raise
     record = _record(track.name, item.id, report, result.exit_code, started, run_url)
     _write_back(track, source, item, record)
+    _post_run(post_run, track, item, record)
     return record
+
+
+def _post_run(
+    post_run: PostRun | None, track: TrackConfig, item: WorkItem, record: RunRecord
+) -> None:
+    if post_run is None:
+        return
+    try:
+        post_run(track, item, record)
+    except Exception as exc:
+        logger.warning(
+            "post-run hook failed",
+            extra={"item": item.id, "error": f"{type(exc).__name__}: {exc}"},
+        )
 
 
 def _with_model(config: Config, track: TrackConfig, model: str | None) -> TrackConfig:
@@ -1284,6 +1315,7 @@ def _run_error(
     exit_code: int | None,
     started: float,
     run_url: str | None,
+    post_run: PostRun | None = None,
 ) -> None:
     """Record a claimed run that Tina could not finish, then apply `on_failure`.
 
@@ -1295,7 +1327,8 @@ def _run_error(
     Under `on_failure = "annotate"` the item is annotated and blocked, as for a
     bad outcome, so it does not sit claimed and unexplained. Under `"leave"`
     the tracker is untouched. A write-back problem is logged and never replaces
-    the original exception.
+    the original exception. `post_run` then gets a `failed` record that names
+    the stage, whatever `on_failure` says.
     """
     logger.error(
         "run error",
@@ -1314,25 +1347,42 @@ def _run_error(
             "run_url": run_url,
         },
     )
-    if track.on_failure != "annotate":
+    if track.on_failure == "annotate":
+        try:
+            source.annotate(item, _error_comment(stage, run_url))
+            source.block(item)
+        except Exception as write_back:
+            logger.warning("write-back failed", extra={"item": item.id, "error": str(write_back)})
+    if post_run is None:
         return
-    try:
-        source.annotate(item, _error_comment(stage, run_url))
-        source.block(item)
-    except Exception as write_back:
-        logger.warning("write-back failed", extra={"item": item.id, "error": str(write_back)})
+    failed = RunRecord.build(
+        track=track.name,
+        item=item.id,
+        report=OutcomeReport(
+            outcome=OutcomeStatus.FAILED,
+            details=f"run stopped with an error while {_stage_text(stage)}",
+        ),
+        exit_code=exit_code,
+        duration_seconds=time.monotonic() - started,
+        run_url=run_url,
+    )
+    _post_run(post_run, track, item, failed)
 
 
 def _error_comment(stage: str, run_url: str | None) -> str:
     """Like `_failure_comment`, for a run that ended in an error rather than an
     outcome. The error and the agent's report stay in the logs."""
-    where = "verifying the agent's report" if stage == "verify" else "running the agent"
     lines = [
-        f"Automated run stopped with an error while {where}; blocking this item from re-dispatch."
+        f"Automated run stopped with an error while {_stage_text(stage)};"
+        " blocking this item from re-dispatch."
     ]
     if run_url:
         lines.append(f"Run logs: {run_url}")
     return "\n\n".join(lines)
+
+
+def _stage_text(stage: str) -> str:
+    return "verifying the agent's report" if stage == "verify" else "running the agent"
 
 
 def _record(

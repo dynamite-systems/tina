@@ -104,6 +104,15 @@ Queue and sweep runs use the same lifecycle:
    logic. To record a verification mismatch without losing the agent's claim,
    preserve the report's outcome/details/artifacts and set `verified=False`.
 
+`run_item` also accepts `post_run(track: TrackConfig, item: WorkItem, record: RunRecord) -> None`,
+which has no default. It runs once for every queue run that claimed its item, after
+the record is logged and `on_failure` is applied, whatever the outcome. A run
+error hands it a `failed` record naming the stage that stopped. It is
+best-effort like write-back: an exception from it is logged as `post-run hook
+failed` and never changes the outcome or replaces a run error. A factory uses
+it for what it owes the item's requester after every run, such as a closing
+comment. Sweep runs have no item and never call it.
+
 Dry runs and early exits invoke none of these callbacks. Exceptions from custom
 callbacks propagate, skip the normal record and outcome write-back, and still
 clean up the temporary workspace. After a claim the worker first logs a `run
