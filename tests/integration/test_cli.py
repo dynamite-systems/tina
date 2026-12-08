@@ -3608,6 +3608,141 @@ def test_tracks_on_one_job_cost_one_listing_per_call(two_tracks: Path) -> None:
     assert launched == [("ops", "OPS-1")]
 
 
+# --- fleet-wide bounds across the tracks of one call ------------------------------
+
+
+class ByTrackExecutor(FakeExecutor):
+    def __init__(self, in_flight: dict[str, list[str]]) -> None:
+        super().__init__()
+        self.by_track = in_flight
+
+    def running(self, track: str) -> list[str]:
+        return list(self.by_track.get(track, []))
+
+
+FLEET = [f"t{n}" for n in range(5)]
+
+
+@pytest.fixture
+def fleet_project(project: Path) -> Path:
+    project.write_text(
+        project.read_text()
+        + "".join(
+            f'\n[{name}]\nsource = "jira"\nquery = "project = {name.upper()}"\n'
+            'track = "remediate"\n'
+            for name in FLEET
+        )
+    )
+    return project
+
+
+def dispatch_fleet(
+    fleet_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: str,
+    in_flight: int = 0,
+    now: float = 0.0,
+) -> ByTrackExecutor:
+    monkeypatch.setenv("TINA_CONTROL_INLINE", policy)
+    executor = ByTrackExecutor(
+        {name: [f"{name}-live-{n}" for n in range(in_flight)] for name in FLEET}
+    )
+    failed = cli.dispatch_tracks(
+        config.load(fleet_project),
+        [name.upper() for name in FLEET],
+        sources={name.upper(): FakeSource(items(f"{name}-1", f"{name}-2")) for name in FLEET},
+        executor=executor,
+        clock=lambda: now,
+    )
+    assert failed == []
+    return executor
+
+
+@pytest.mark.parametrize(
+    ("policy", "in_flight", "launched", "bound"),
+    [
+        ("max_concurrency = 10", 0, 10, None),
+        ("max_concurrency = 10\nmax_in_flight = 10", 4, 0, "max_in_flight"),
+        ("max_concurrency = 10\nmax_in_flight = 23", 4, 3, "max_in_flight"),
+        ("max_concurrency = 10\nmax_launches = 3", 0, 3, "max_launches"),
+        ("max_concurrency = 10\nmax_in_flight = 4\nmax_launches = 3", 0, 3, "max_launches"),
+        ("max_concurrency = 10\nmax_in_flight = 2\nmax_launches = 3", 0, 2, "max_in_flight"),
+    ],
+    ids=[
+        "no-bounds",
+        "fleet-full",
+        "fleet-room",
+        "launch-budget",
+        "launches-tighter",
+        "fleet-tighter",
+    ],
+)
+def test_fleet_bounds_cap_the_whole_call(
+    fleet_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    records: io.StringIO,
+    policy: str,
+    in_flight: int,
+    launched: int,
+    bound: str | None,
+) -> None:
+    executor = dispatch_fleet(fleet_project, monkeypatch, policy, in_flight)
+
+    assert len(executor.enqueued) == launched
+    assert len({track for track, _ in executor.enqueued}) == min(launched, len(FLEET))
+    origins = {
+        line["track"]: line["limit_origin"]
+        for line in json_lines(records.getvalue())
+        if line["message"] == "dispatching"
+    }
+    per_track = {name: [t for t, _ in executor.enqueued].count(name) for name in FLEET}
+    short = {name for name, count in per_track.items() if count < 2}
+    assert {track for track, origin in origins.items() if origin == bound} == (
+        short if bound else set()
+    )
+
+
+def test_the_starting_track_rotates_between_calls(
+    fleet_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = dispatch_fleet(fleet_project, monkeypatch, "max_launches = 1", now=0.0)
+    second = dispatch_fleet(fleet_project, monkeypatch, "max_launches = 1", now=60.0)
+
+    assert first.enqueued[0][0] != second.enqueued[0][0]
+
+
+def test_the_fleet_cap_applies_to_a_track_with_its_own_cap(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project.write_text(project.read_text() + "max_concurrency = 5\n")
+    monkeypatch.setenv("TINA_CONTROL_INLINE", "max_in_flight = 3")
+    executor = FakeExecutor(in_flight=["VUL-9"])
+
+    cli.dispatch_track(
+        config.load(project),
+        "vul",
+        source=FakeSource(items("VUL-1", "VUL-2", "VUL-3")),
+        executor=executor,
+    )
+
+    assert executor.enqueued == [("vul", "VUL-1"), ("vul", "VUL-2")]
+
+
+def test_a_sweep_waits_when_the_fleet_is_full(
+    sweep_project: Path, monkeypatch: pytest.MonkeyPatch, records: io.StringIO
+) -> None:
+    monkeypatch.setenv("TINA_CONTROL_INLINE", "max_launches = 0")
+    executor = FakeExecutor()
+
+    cli.dispatch_track(config.load(sweep_project), "reap", executor=executor)
+
+    assert executor.enqueued == []
+    (record,) = [
+        line for line in json_lines(records.getvalue()) if line["message"] == "dispatching"
+    ]
+    assert (record["workers"], record["limit_origin"]) == (0, "max_launches")
+
+
 def test_dispatch_paces_the_query_by_source(project: Path) -> None:
     paced: list[str] = []
 

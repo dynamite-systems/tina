@@ -14,6 +14,22 @@ the caller's ceiling, never raise it. Values above the in-code ceiling are
 clamped. Workers never read the file — an item already claimed is worth more
 finished than stopped.
 
+Two optional keys bound a dispatch call as a whole, across every track it
+dispatches:
+
+```toml
+max_in_flight = 500   # live workers across the call's tracks, counted before launching
+max_launches = 150    # enqueues per call, e.g. under Cloud Run's 180 RunJob calls a minute
+```
+
+The fleet cap applies to every track, including one with its own
+`max_concurrency`. Launches are granted one per track per pass, round-robin
+from a starting track that moves with the call's minute, so early tracks
+cannot take the whole budget; leftovers wait for the next call. Each track's
+`dispatching` record names `max_in_flight` or `max_launches` as its
+`limit_origin` when that bound cut its launches. Like the other keys, an
+invalid value pauses the factory. A dry run does not apply them.
+
 Tina finds the file in this order
 ([ADR-012](adr/012-control-file-is-a-path.md)):
 

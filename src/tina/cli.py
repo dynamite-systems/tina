@@ -15,9 +15,11 @@ import shlex
 import tempfile
 import threading
 import time
+import zlib
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -345,73 +347,17 @@ def dispatch_track(
     `policy` is the control policy already read for this call, when a caller
     dispatching several tracks read it once for all of them. `pace`, when
     given, is called with the track's source name right before the query.
+
+    The control file's `max_in_flight` and `max_launches`, when set, bound the
+    call as a whole (see `_fleet`); with one track they lower its budget.
     """
-    track = config.track(track_name)
-    _require_enabled(config, track)
     if policy is None:
         policy = control.load(config.control_path())
-    if policy.paused:
-        _paused_dispatch(track, policy, dry_run)
+    plan = _plan_track(config, track_name, limit, source, executor, dry_run, governor, policy, pace)
+    if plan is None:
         return
-
-    if track.mode == "sweep":
-        _dispatch_sweep(config, track, policy, executor, dry_run, governor)
-        return
-
-    effective, limit_origin = _effective_limit(limit, track, policy)
-    source = source or sources.build(track, config=config)
-    query = _query_for(track, source)
-    if dry_run:
-        if pace is not None:
-            pace(track.source or "")
-        _preview(config, track, source.query(query), limit, effective, limit_origin, policy)
-        return
-
-    executor = executor or executors.build(config)
-    in_flight = executor.running(track.name)
-    cap, cap_origin = _governed(governor, track.name, effective, len(in_flight), limit_origin)
-    budget = max(0, cap - len(in_flight))
-    if pace is not None:
-        pace(track.source or "")
-    items = source.query(query)
-    logger.info(
-        "dispatching",
-        extra={
-            "track": track.name,
-            "limit": limit,
-            "effective_limit": cap,
-            "limit_origin": cap_origin,
-            "ceiling": effective,
-            "in_flight": len(in_flight),
-            "budget": budget,
-            "matched": len(items),
-        },
-    )
-    running = set(in_flight)
-    launched = 0
-    try:
-        for item in items:
-            if launched >= budget:
-                break
-            if item.id in running:
-                logger.info(
-                    "already in flight", extra=_item_fields(track.name, item, config.executor)
-                )
-                continue
-            executor.enqueue(track.name, item.id)
-            logger.info("enqueued", extra=_item_fields(track.name, item, config.executor))
-            launched += 1
-    finally:
-        _report_to_governor(
-            governor,
-            track.name,
-            ceiling=effective,
-            cap=cap,
-            in_flight=len(in_flight),
-            budget=budget,
-            matched=len(items),
-            launched=launched,
-        )
+    ((granted, bound),) = _fleet([plan], policy, 0).values()
+    plan.launch(plan.executor, granted, bound)
 
 
 def dispatch_tracks(
@@ -426,6 +372,7 @@ def dispatch_tracks(
     concurrency: int = DISPATCH_CONCURRENCY,
     deadline: float = TRACK_DEADLINE,
     pacing: Mapping[str, float] = SOURCE_PACING,
+    clock: Callable[[], float] = time.time,
 ) -> list[str]:
     """`dispatch_track` for several tracks in one call. Returns the failed ones.
 
@@ -448,6 +395,11 @@ def dispatch_tracks(
 
     Every track shares one executor, and in-flight workers are counted inside
     its `snapshot` when it has one, so tracks on a shared job cost one listing.
+
+    Dispatch runs in two passes. The first counts in-flight workers and runs
+    each track's query. Then `_fleet` grants launches across the tracks that
+    planned, round-robin from a starting track picked from `clock`, and the
+    second pass enqueues them.
     """
     policy = control.load(config.control_path())
     pacer = _Pacer(pacing)
@@ -455,23 +407,35 @@ def dispatch_tracks(
     if executor is None and not dry_run and not policy.paused:
         executor = _shared_executor(config)
 
-    def one(name: str, expired: Callable[[], bool]) -> None:
-        dispatch_track(
+    plans: dict[str, _Plan] = {}
+
+    def plan(name: str, expired: Callable[[], bool]) -> None:
+        planned = _plan_track(
             config,
             name,
             limit,
-            source=given.get(name),
-            executor=_Cancellable(config, executor, expired),
-            dry_run=dry_run,
-            governor=governor,
-            policy=policy,
-            pace=pacer.wait,
+            given.get(name),
+            _Cancellable(config, executor, expired),
+            dry_run,
+            governor,
+            policy,
+            pacer.wait,
         )
+        if planned is not None:
+            plans[name] = planned
 
     names = list(dict.fromkeys(track_names))
     snapshot = getattr(executor, "snapshot", None)
     with snapshot() if callable(snapshot) else nullcontext():
-        isolated = _isolated(names, one, 1 if dry_run else concurrency, deadline)
+        isolated = _isolated(names, plan, 1 if dry_run else concurrency, deadline)
+    ready = [name for name in names if name in plans and name not in isolated]
+    grants = _fleet([plans[name] for name in ready], policy, _rotation(clock(), len(ready)))
+
+    def launch(name: str, expired: Callable[[], bool]) -> None:
+        granted, bound = grants[plans[name].track.name]
+        plans[name].launch(_Cancellable(config, executor, expired), granted, bound)
+
+    isolated |= _isolated(ready, launch, concurrency, deadline)
     failed = [name for name in names if name in isolated]
     logger.info("dispatch complete", extra={"tracks": len(names), "failed": failed})
     return failed
@@ -712,15 +676,80 @@ def _paused_dispatch(track: TrackConfig, policy: control.LoadedPolicy, dry_run: 
     output.dry_run_footer(action="exit paused without querying")
 
 
-def _dispatch_sweep(
+def _plan_track(
+    config: Config,
+    track_name: str,
+    limit: int | None,
+    source: Source | None,
+    executor: Executor | None,
+    dry_run: bool,
+    governor: Governor | None,
+    policy: control.LoadedPolicy,
+    pace: Callable[[str], None] | None,
+) -> _Plan | None:
+    """Everything a dispatch does before its first enqueue, or None when the
+    track has nothing to launch: paused, or a dry run already previewed."""
+    track = config.track(track_name)
+    _require_enabled(config, track)
+    if policy.paused:
+        _paused_dispatch(track, policy, dry_run)
+        return None
+    if track.mode == "sweep":
+        return _plan_sweep(config, track, policy, executor, dry_run, governor)
+
+    effective, limit_origin = _effective_limit(limit, track, policy)
+    source = source or sources.build(track, config=config)
+    query = _query_for(track, source)
+    if dry_run:
+        if pace is not None:
+            pace(track.source or "")
+        _preview(config, track, source.query(query), limit, effective, limit_origin, policy)
+        return None
+
+    executor = executor or executors.build(config)
+    in_flight = executor.running(track.name)
+    cap, cap_origin = _governed(governor, track.name, effective, len(in_flight), limit_origin)
+    budget = max(0, cap - len(in_flight))
+    if pace is not None:
+        pace(track.source or "")
+    items = source.query(query)
+    return _QueuePlan(
+        config=config,
+        track=track,
+        executor=executor,
+        governor=governor,
+        in_flight=in_flight,
+        budget=budget,
+        items=items,
+        fields={
+            "track": track.name,
+            "limit": limit,
+            "effective_limit": cap,
+            "limit_origin": cap_origin,
+            "ceiling": effective,
+            "in_flight": len(in_flight),
+            "budget": budget,
+            "matched": len(items),
+        },
+        facts={
+            "ceiling": effective,
+            "cap": cap,
+            "in_flight": len(in_flight),
+            "budget": budget,
+            "matched": len(items),
+        },
+    )
+
+
+def _plan_sweep(
     config: Config,
     track: TrackConfig,
     policy: control.LoadedPolicy,
     executor: Executor | None,
     dry_run: bool,
     governor: Governor | None = None,
-) -> None:
-    """Enqueue exactly one worker with no item. No source, no query.
+) -> _Plan | None:
+    """One worker with no item. No source, no query.
 
     `--limit` does not apply: a sweep has no queue to take more of, and the
     skill discovers its own work. The control file still gates it — a sweep
@@ -740,7 +769,7 @@ def _dispatch_sweep(
         )
         logger.info("dispatching", extra=fields | {"dry_run": True})
         _preview_sweep(config, track, workers, policy)
-        return
+        return None
 
     executor = executor or executors.build(config)
     in_flight = executor.running(track.name)
@@ -749,31 +778,187 @@ def _dispatch_sweep(
     workers = min(cap, 1)
     if workers and in_flight:
         workers, limit_origin = 0, "in_flight"
-    logger.info(
-        "dispatching",
-        extra=_sweep_dispatch_fields(
+    return _SweepPlan(
+        config=config,
+        track=track,
+        executor=executor,
+        governor=governor,
+        in_flight=in_flight,
+        budget=workers,
+        fields=_sweep_dispatch_fields(
             track.name, workers, limit_origin, len(in_flight), ceiling=ceiling, cap=cap
         ),
+        facts={
+            "ceiling": ceiling,
+            "cap": cap,
+            "in_flight": len(in_flight),
+            "budget": workers,
+            "matched": 0,
+        },
     )
-    launched = 0
-    try:
-        if workers:
-            executor.enqueue(track.name)
-            logger.info("enqueued", extra=_sweep_fields(track.name, config.executor))
-            launched = 1
-        elif in_flight:
-            logger.info("already in flight", extra=_sweep_fields(track.name, config.executor))
-    finally:
-        _report_to_governor(
-            governor,
-            track.name,
-            ceiling=ceiling,
-            cap=cap,
-            in_flight=len(in_flight),
-            budget=workers,
-            matched=0,
-            launched=launched,
+
+
+@dataclass
+class _QueuePlan:
+    """A queue track counted and queried, waiting for its share of the fleet."""
+
+    config: Config
+    track: TrackConfig
+    executor: Executor
+    governor: Governor | None
+    in_flight: list[str]
+    budget: int
+    fields: dict[str, Any]
+    facts: dict[str, int]
+    items: list[WorkItem]
+
+    @property
+    def wanted(self) -> int:
+        running = set(self.in_flight)
+        return min(self.budget, sum(1 for item in self.items if item.id not in running))
+
+    def launch(self, executor: Executor, granted: int, bound: str | None) -> None:
+        budget = self.budget if bound is None else granted
+        fields = (
+            self.fields
+            if bound is None
+            else self.fields
+            | {
+                "budget": granted,
+                "limit_origin": bound,
+            }
         )
+        logger.info("dispatching", extra=fields)
+        running = set(self.in_flight)
+        launched = 0
+        try:
+            for item in self.items:
+                if launched >= budget:
+                    break
+                if item.id in running:
+                    logger.info(
+                        "already in flight",
+                        extra=_item_fields(self.track.name, item, self.config.executor),
+                    )
+                    continue
+                executor.enqueue(self.track.name, item.id)
+                logger.info(
+                    "enqueued", extra=_item_fields(self.track.name, item, self.config.executor)
+                )
+                launched += 1
+        finally:
+            _report_to_governor(
+                self.governor,
+                self.track.name,
+                **self.facts | {"budget": budget, "launched": launched},
+            )
+
+
+@dataclass
+class _SweepPlan:
+    """A sweep track counted, waiting for its share of the fleet."""
+
+    config: Config
+    track: TrackConfig
+    executor: Executor
+    governor: Governor | None
+    in_flight: list[str]
+    budget: int
+    fields: dict[str, Any]
+    facts: dict[str, int]
+
+    @property
+    def wanted(self) -> int:
+        return self.budget
+
+    def launch(self, executor: Executor, granted: int, bound: str | None) -> None:
+        workers = self.budget if bound is None else granted
+        fields = (
+            self.fields
+            if bound is None
+            else self.fields
+            | {
+                "workers": granted,
+                "limit_origin": bound,
+            }
+        )
+        logger.info("dispatching", extra=fields)
+        launched = 0
+        try:
+            if workers:
+                executor.enqueue(self.track.name)
+                logger.info("enqueued", extra=_sweep_fields(self.track.name, self.config.executor))
+                launched = 1
+            elif self.in_flight:
+                logger.info(
+                    "already in flight", extra=_sweep_fields(self.track.name, self.config.executor)
+                )
+        finally:
+            _report_to_governor(
+                self.governor,
+                self.track.name,
+                **self.facts | {"budget": workers, "launched": launched},
+            )
+
+
+type _Plan = _QueuePlan | _SweepPlan
+
+
+def _fleet(
+    plans: Sequence[_Plan], policy: control.LoadedPolicy, start: int
+) -> dict[str, tuple[int, str | None]]:
+    """Launches per track under the fleet bounds, and the bound that cut it.
+
+    `max_in_flight` caps live workers across every track of the call, a
+    track's own `max_concurrency` included; `max_launches` caps enqueues per
+    call. Launches go one per track per pass, round-robin from `plans[start]`,
+    so early tracks cannot take the whole budget. Leftovers wait for the next
+    call, which recounts from live state. Unset bounds grant every track what
+    it wants.
+    """
+    bounds = [
+        (max(0, value - sum(len(plan.in_flight) for plan in plans)), name)
+        if name == "max_in_flight"
+        else (value, name)
+        for value, name in (
+            (policy.max_in_flight, "max_in_flight"),
+            (policy.max_launches, "max_launches"),
+        )
+        if value is not None
+    ]
+    granted = {plan.track.name: 0 for plan in plans}
+    wanted = {plan.track.name: plan.wanted for plan in plans}
+    if not bounds:
+        return {name: (want, None) for name, want in wanted.items()}
+    room, bound = min(bounds)
+    order = [plan.track.name for plan in [*plans[start:], *plans[:start]]]
+    while room > 0 and any(granted[name] < wanted[name] for name in order):
+        for name in order:
+            if room > 0 and granted[name] < wanted[name]:
+                granted[name] += 1
+                room -= 1
+    logger.info(
+        "fleet budget",
+        extra={
+            "max_in_flight": policy.max_in_flight,
+            "max_launches": policy.max_launches,
+            "in_flight": sum(len(plan.in_flight) for plan in plans),
+            "wanted": sum(wanted.values()),
+            "granted": sum(granted.values()),
+            "start": order[0] if order else "",
+        },
+    )
+    return {
+        name: (granted[name], bound if granted[name] < wanted[name] else None) for name in order
+    }
+
+
+def _rotation(now: float, tracks: int) -> int:
+    """The starting track for a call: a hash of the call's minute, so the
+    start moves between calls without any state kept between them."""
+    if tracks < 1:
+        return 0
+    return zlib.crc32(str(int(now // 60)).encode()) % tracks
 
 
 def _sweep_dispatch_fields(

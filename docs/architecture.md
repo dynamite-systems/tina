@@ -247,6 +247,12 @@ the command line can only lower whichever of those applies. With none of the
 three set, the ceiling is 1. The dispatch record names which knob won, so a
 cycle that launched fewer workers than expected is explainable from the log.
 
+Above the per-track ceilings, the control file's `max_in_flight` and
+`max_launches` bound the whole call ([control.md](control.md)). A multi-track
+dispatch counts and queries every track first, then grants launches
+round-robin under those bounds, from a starting track derived from the call's
+time rather than stored state (I4).
+
 A deployment may also hand `dispatch_track` a **governor**
 ([ADR-017](adr/017-governor-seam.md)): an object asked once per cycle for a
 lower cap, and told afterwards what the cycle did — the ceiling, the cap that
