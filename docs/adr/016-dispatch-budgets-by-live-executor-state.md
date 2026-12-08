@@ -44,3 +44,10 @@ workers have finite timeouts, so the deep tail is all terminal in practice.
 - The horizon trades completeness for bounded paging: a worker that outlives
   it stops being counted. That worker has also outlived any sane timeout, so
   the miscount is the smaller problem.
+
+## Amendment (tina#147)
+
+A count-based horizon misses a quiet track's live worker once many tracks
+share one job. `cloudrun` now stops paging at executions older than
+`in_flight_window` seconds, and a multi-track dispatch lists each job once per
+call. Nothing is stored between calls, so the decision above stands.

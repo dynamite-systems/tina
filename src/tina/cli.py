@@ -17,7 +17,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -445,10 +445,15 @@ def dispatch_tracks(
 
     The governor, when given, is asked per track as in `dispatch_track`, and
     from several threads: it must be safe to call concurrently.
+
+    Every track shares one executor, and in-flight workers are counted inside
+    its `snapshot` when it has one, so tracks on a shared job cost one listing.
     """
     policy = control.load(config.control_path())
     pacer = _Pacer(pacing)
     given = sources or {}
+    if executor is None and not dry_run and not policy.paused:
+        executor = _shared_executor(config)
 
     def one(name: str, expired: Callable[[], bool]) -> None:
         dispatch_track(
@@ -464,10 +469,21 @@ def dispatch_tracks(
         )
 
     names = list(dict.fromkeys(track_names))
-    isolated = _isolated(names, one, 1 if dry_run else concurrency, deadline)
+    snapshot = getattr(executor, "snapshot", None)
+    with snapshot() if callable(snapshot) else nullcontext():
+        isolated = _isolated(names, one, 1 if dry_run else concurrency, deadline)
     failed = [name for name in names if name in isolated]
     logger.info("dispatch complete", extra={"tracks": len(names), "failed": failed})
     return failed
+
+
+def _shared_executor(config: Config) -> Executor | None:
+    """The executor every track of the call uses, or None when it cannot be
+    built, so each track builds its own and fails with the reason."""
+    try:
+        return executors.build(config)
+    except TinaError:
+        return None
 
 
 def _isolated(

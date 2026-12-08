@@ -49,6 +49,9 @@ region = "us-central1"
 job = "tina-worker"
 # Or one job per track, so each gets its own machine size and timeout:
 # job = "tina-{track}"
+# How far back, in seconds, to look for live workers. Cover the longest a
+# worker can run: task timeout times (max_retries + 1).
+# in_flight_window = 86400
 
 # Every other table is a track: source -> skill -> result.
 

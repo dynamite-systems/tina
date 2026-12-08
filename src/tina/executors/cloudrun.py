@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import itertools
 import os
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,11 +29,6 @@ EXECUTION_ENV = "CLOUD_RUN_EXECUTION"
 #: The Admin API sheds load with 503 UNAVAILABLE. One wait per retry, then the
 #: error stands. Every other failure is permanent and raises immediately.
 RUN_JOB_WAITS = (2.0, 8.0, 20.0)
-
-#: How many executions `running` examines, newest first, before it stops
-#: paging. Workers have finite timeouts, so anything deeper than this many
-#: launches has long since finished; paging further would only spend quota.
-RUNNING_HORIZON = 200
 
 INSTALL_HINT = (
     "install tina with the extra: `uv add 'tina-cli[cloudrun]'` or "
@@ -51,6 +49,7 @@ class CloudRunExecutor:
         sleep: Callable[[float], None] = time.sleep,
         executions_client: Any = None,
         env: dict[str, str] | None = None,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         # Required keys are enforced by CloudRunOptions at config load, so a
         # misconfigured job fails before the first query runs, not after.
@@ -62,6 +61,9 @@ class CloudRunExecutor:
         # Set over the job's own environment for each execution; nothing else
         # of the dispatcher's environment reaches the worker.
         self.env = env or {}
+        self._now = now
+        self._lock = threading.Lock()
+        self._listings: dict[str, _Listing] | None = None
 
     @property
     def client(self) -> Any:
@@ -125,23 +127,55 @@ class CloudRunExecutor:
         """Item ids read back from the args `enqueue` set on live executions.
 
         Live means no completion time yet. The listing comes back newest
-        first and stops at `RUNNING_HORIZON` executions; nothing is stored
-        between calls (ADR-016). A worker whose args name another track is
-        someone else's business, and an item-less one is the sweep marker.
+        first and stops at executions created more than `in_flight_window`
+        seconds ago; nothing is stored between calls (ADR-016). A worker whose
+        args name another track is someone else's business, and an item-less
+        one is the sweep marker. Inside `snapshot`, each job is listed once.
         """
-        in_flight: list[str] = []
         job = self.options.job_path(track)
-        # The pager fetches further pages lazily, so the loop is inside too.
+        return [item for name, item in self._workers(job) if name == track]
+
+    @contextmanager
+    def snapshot(self) -> Iterator[None]:
+        """List each job at most once for the duration of the block.
+
+        One dispatch call over many tracks on a shared job then costs one
+        listing, not one per track. The listings are dropped on exit.
+        """
+        with self._lock:
+            self._listings = {}
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._listings = None
+
+    def _workers(self, job: str) -> list[tuple[str | None, str]]:
+        with self._lock:
+            listings = self._listings
+            listing = None if listings is None else listings.setdefault(job, _Listing())
+        if listing is None:
+            return self._list(job)
+        with listing.lock:
+            if listing.workers is None:
+                listing.workers = self._list(job)
+            return listing.workers
+
+    def _list(self, job: str) -> list[tuple[str | None, str]]:
+        cutoff = self._now() - timedelta(seconds=self.options.in_flight_window)
+        workers: list[tuple[str | None, str]] = []
         with _api_errors("list executions", job, self.options.project):
-            executions = self.executions_client.list_executions(parent=job)
-            for execution in itertools.islice(executions, RUNNING_HORIZON):
+            for execution in self.executions_client.list_executions(parent=job):
+                created = execution.create_time
+                if created is not None and created < cutoff:
+                    break
                 if execution.completion_time:
                     continue
                 args = _execution_args(execution)
-                if _flag_value(args, "--track") != track:
-                    continue
-                in_flight.append(_flag_value(args, "--item") or SWEEP_ITEM)
-        return in_flight
+                workers.append(
+                    (_flag_value(args, "--track"), _flag_value(args, "--item") or SWEEP_ITEM)
+                )
+        return workers
 
     def run_url(self) -> str | None:
         """Console URL of the execution this worker is running inside.
@@ -158,6 +192,12 @@ class CloudRunExecutor:
             "https://console.cloud.google.com/run/jobs/executions/details/"
             f"{self.options.region}/{execution}/logs?project={self.options.project}"
         )
+
+
+@dataclass
+class _Listing:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    workers: list[tuple[str | None, str]] | None = None
 
 
 def _execution_args(execution: Any) -> list[str]:
