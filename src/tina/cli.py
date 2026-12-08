@@ -20,6 +20,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -403,11 +404,12 @@ def dispatch_tracks(
     """
     policy = control.load(config.control_path())
     pacer = _Pacer(pacing)
-    given = sources or {}
+    given = {_canonical(config, name): source for name, source in (sources or {}).items()}
     if executor is None and not dry_run and not policy.paused:
         executor = _shared_executor(config)
 
     plans: dict[str, _Plan] = {}
+    counts: dict[str, int | None] = {}
 
     def plan(name: str, expired: Callable[[], bool]) -> None:
         planned = _plan_track(
@@ -415,7 +417,7 @@ def dispatch_tracks(
             name,
             limit,
             given.get(name),
-            _Cancellable(config, executor, expired),
+            _Cancellable(config, executor, expired, partial(counts.__setitem__, name)),
             dry_run,
             governor,
             policy,
@@ -424,21 +426,33 @@ def dispatch_tracks(
         if planned is not None:
             plans[name] = planned
 
-    names = list(dict.fromkeys(track_names))
+    names = list(dict.fromkeys(_canonical(config, name) for name in track_names))
     snapshot = getattr(executor, "snapshot", None)
     with snapshot() if callable(snapshot) else nullcontext():
         isolated = _isolated(names, plan, 1 if dry_run else concurrency, deadline)
     ready = [name for name in names if name in plans and name not in isolated]
-    grants = _fleet([plans[name] for name in ready], policy, _rotation(clock(), len(ready)))
+    if ready:
+        start = _rotation(clock(), len(ready))
+        unplanned = [counts[name] for name in names if name in isolated and name in counts]
+        grants = _fleet([plans[name] for name in ready], policy, start, unplanned)
 
-    def launch(name: str, expired: Callable[[], bool]) -> None:
-        granted, bound = grants[plans[name].track.name]
-        plans[name].launch(_Cancellable(config, executor, expired), granted, bound)
+        def launch(name: str, expired: Callable[[], bool]) -> None:
+            granted, bound = grants[name]
+            plans[name].launch(_Cancellable(config, executor, expired), granted, bound)
 
-    isolated |= _isolated(ready, launch, concurrency, deadline)
+        isolated |= _isolated([*ready[start:], *ready[:start]], launch, concurrency, deadline)
     failed = [name for name in names if name in isolated]
     logger.info("dispatch complete", extra={"tracks": len(names), "failed": failed})
     return failed
+
+
+def _canonical(config: Config, name: str) -> str:
+    """The track's table key, so one track named twice in two casings runs once.
+    An unknown name stays as given and fails in its own slot."""
+    try:
+        return config.track(name).name
+    except ConfigError:
+        return name
 
 
 def _shared_executor(config: Config) -> Executor | None:
@@ -523,10 +537,17 @@ class _Cancellable:
     once the track's deadline has passed, and builds the configured executor
     only on first use, so a dry run never constructs one."""
 
-    def __init__(self, config: Config, executor: Executor | None, expired: Callable[[], bool]):
+    def __init__(
+        self,
+        config: Config,
+        executor: Executor | None,
+        expired: Callable[[], bool],
+        counted: Callable[[int | None], None] = lambda count: None,
+    ):
         self._config = config
         self._executor = executor
         self._expired = expired
+        self._counted = counted
 
     def _real(self) -> Executor:
         if self._executor is None:
@@ -542,7 +563,10 @@ class _Cancellable:
         return self._real().run_url()
 
     def running(self, track: str) -> list[str]:
-        return self._real().running(track)
+        self._counted(None)
+        found = self._real().running(track)
+        self._counted(len(found))
+        return found
 
 
 class _Pacer:
@@ -905,7 +929,10 @@ type _Plan = _QueuePlan | _SweepPlan
 
 
 def _fleet(
-    plans: Sequence[_Plan], policy: control.LoadedPolicy, start: int
+    plans: Sequence[_Plan],
+    policy: control.LoadedPolicy,
+    start: int,
+    unplanned: Sequence[int | None] = (),
 ) -> dict[str, tuple[int, str | None]]:
     """Launches per track under the fleet bounds, and the bound that cut it.
 
@@ -915,16 +942,22 @@ def _fleet(
     so early tracks cannot take the whole budget. Leftovers wait for the next
     call, which recounts from live state. Unset bounds grant every track what
     it wants.
+
+    `unplanned` holds the in-flight counts of tracks that failed after
+    counting, which still occupy the fleet, and None for a track whose count
+    failed. An unknown count fails the fleet cap closed: nothing launches.
     """
+    in_flight = sum(len(plan.in_flight) for plan in plans) + sum(
+        count for count in unplanned if count is not None
+    )
+    uncounted = sum(1 for count in unplanned if count is None)
+    fleet_room = None
+    if policy.max_in_flight is not None:
+        fleet_room = 0 if uncounted else max(0, policy.max_in_flight - in_flight)
     bounds = [
-        (max(0, value - sum(len(plan.in_flight) for plan in plans)), name)
-        if name == "max_in_flight"
-        else (value, name)
-        for value, name in (
-            (policy.max_in_flight, "max_in_flight"),
-            (policy.max_launches, "max_launches"),
-        )
-        if value is not None
+        (room, name)
+        for room, name in ((fleet_room, "max_in_flight"), (policy.max_launches, "max_launches"))
+        if room is not None
     ]
     granted = {plan.track.name: 0 for plan in plans}
     wanted = {plan.track.name: plan.wanted for plan in plans}
@@ -942,7 +975,8 @@ def _fleet(
         extra={
             "max_in_flight": policy.max_in_flight,
             "max_launches": policy.max_launches,
-            "in_flight": sum(len(plan.in_flight) for plan in plans),
+            "in_flight": in_flight,
+            "uncounted": uncounted,
             "wanted": sum(wanted.values()),
             "granted": sum(granted.values()),
             "start": order[0] if order else "",

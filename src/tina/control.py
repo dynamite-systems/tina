@@ -163,7 +163,14 @@ def _fail_closed(origin: str, problem: str) -> LoadedPolicy:
         "control policy invalid; pausing dispatch",
         extra={"origin": origin, "problem": problem},
     )
-    return LoadedPolicy(paused=True, max_concurrency=0, origin=origin, problem=problem)
+    return LoadedPolicy(
+        paused=True,
+        max_concurrency=0,
+        origin=origin,
+        problem=problem,
+        max_in_flight=0,
+        max_launches=0,
+    )
 
 
 def _clamp(value: int | None) -> int | None:

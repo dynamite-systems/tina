@@ -128,7 +128,9 @@ def test_a_bool_is_not_an_int(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 def test_an_invalid_fleet_bound_pauses(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
     monkeypatch.setenv("TINA_CONTROL_INLINE", text)
 
-    assert control.load().paused is True
+    policy = control.load()
+
+    assert (policy.paused, policy.max_in_flight, policy.max_launches) == (True, 0, 0)
 
 
 def test_fleet_bounds_are_kept(monkeypatch: pytest.MonkeyPatch) -> None:

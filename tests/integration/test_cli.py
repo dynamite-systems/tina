@@ -3702,6 +3702,57 @@ def test_fleet_bounds_cap_the_whole_call(
     )
 
 
+class FailingCountExecutor(ByTrackExecutor):
+    def running(self, track: str) -> list[str]:
+        if track == "t0":
+            raise TinaError("listing denied")
+        return super().running(track)
+
+
+@pytest.mark.parametrize(
+    ("policy", "broken", "launched"),
+    [
+        ("max_concurrency = 10\nmax_in_flight = 10", "query", 0),
+        ("max_concurrency = 10\nmax_in_flight = 14", "query", 4),
+        ("max_concurrency = 10\nmax_in_flight = 100", "count", 0),
+        ("max_concurrency = 10", "count", 8),
+    ],
+    ids=["failed-query-still-counts", "failed-query-room", "unknown-count-fails-closed", "no-cap"],
+)
+def test_a_failed_track_still_occupies_the_fleet(
+    fleet_project: Path, monkeypatch: pytest.MonkeyPatch, policy: str, broken: str, launched: int
+) -> None:
+    monkeypatch.setenv("TINA_CONTROL_INLINE", policy)
+    live = {"t0": [f"t0-live-{n}" for n in range(10)]}
+    executor = (FailingCountExecutor if broken == "count" else ByTrackExecutor)(live)
+    sources_by_track: dict[str, Source] = {
+        name: FakeSource(items(f"{name}-1", f"{name}-2")) for name in FLEET
+    }
+    if broken == "query":
+        sources_by_track["t0"] = BrokenSource([])
+
+    failed = cli.dispatch_tracks(
+        config.load(fleet_project), FLEET, sources=sources_by_track, executor=executor
+    )
+
+    assert failed == ["t0"]
+    assert len(executor.enqueued) == launched
+
+
+def test_one_track_named_in_two_casings_dispatches_once(
+    two_tracks: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TINA_CONTROL_INLINE", "max_concurrency = 5\nmax_launches = 1")
+    executor = wire_by_track(monkeypatch, {"vul": FakeSource(items("VUL-1", "VUL-2"))})
+
+    result = runner.invoke(
+        cli.app, ["dispatch", "--track", "vul", "--track", "VUL", "--config", str(two_tracks)]
+    )
+
+    assert result.exit_code == 0, plain(result.stderr)
+    assert executor.enqueued == [("vul", "VUL-1")]
+
+
 def test_the_starting_track_rotates_between_calls(
     fleet_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
