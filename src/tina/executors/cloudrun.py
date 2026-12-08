@@ -63,19 +63,22 @@ class CloudRunExecutor:
         self.env = env or {}
         self._now = now
         self._lock = threading.Lock()
+        self._client_lock = threading.Lock()
         self._listings: dict[str, _Listing] | None = None
 
     @property
     def client(self) -> Any:
-        if self._client is None:
-            self._client = _jobs_client()
-        return self._client
+        with self._client_lock:
+            if self._client is None:
+                self._client = _jobs_client()
+            return self._client
 
     @property
     def executions_client(self) -> Any:
-        if self._executions_client is None:
-            self._executions_client = _run_v2().ExecutionsClient()
-        return self._executions_client
+        with self._client_lock:
+            if self._executions_client is None:
+                self._executions_client = _run_v2().ExecutionsClient()
+            return self._executions_client
 
     @property
     def job_path(self) -> str:
@@ -157,8 +160,14 @@ class CloudRunExecutor:
         if listing is None:
             return self._list(job)
         with listing.lock:
+            if listing.error is not None:
+                raise listing.error
             if listing.workers is None:
-                listing.workers = self._list(job)
+                try:
+                    listing.workers = self._list(job)
+                except ExecutorError as exc:
+                    listing.error = exc
+                    raise
             return listing.workers
 
     def _list(self, job: str) -> list[tuple[str | None, str]]:
@@ -198,6 +207,7 @@ class CloudRunExecutor:
 class _Listing:
     lock: threading.Lock = field(default_factory=threading.Lock)
     workers: list[tuple[str | None, str]] | None = None
+    error: ExecutorError | None = None
 
 
 def _execution_args(execution: Any) -> list[str]:

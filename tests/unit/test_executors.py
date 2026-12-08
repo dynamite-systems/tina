@@ -480,19 +480,51 @@ def test_cloudrun_running_names_an_item_less_worker_with_the_sweep_marker() -> N
 
 @pytest.mark.parametrize(
     ("window", "counted"),
-    [(3600, []), (86400, ["VUL-deep"])],
+    [(3600 * 4, []), (86400, ["VUL-deep"])],
     ids=["older-than-window", "inside-window"],
 )
 def test_cloudrun_running_stops_paging_at_the_window(window: int, counted: list[str]) -> None:
-    finished = [
-        FakeExecution(worker_args("bug", f"{n}"), done=True, age=timedelta(seconds=n))
-        for n in range(300)
+    newer = [
+        FakeExecution(worker_args("bug", f"{n}"), done=True, age=timedelta(minutes=n))
+        for n in range(250)
     ]
-    live = FakeExecution(worker_args("vul", "VUL-deep"), age=timedelta(hours=2))
-    after = FakeExecution(worker_args("vul", "VUL-never"), age=timedelta(days=2))
-    executor = running_executor([*finished[:250], live, *finished[250:], after], window=window)
+    live = FakeExecution(worker_args("vul", "VUL-deep"), age=timedelta(minutes=250))
+    older = [
+        FakeExecution(worker_args("bug", f"{n}"), done=True, age=timedelta(minutes=n))
+        for n in range(251, 300)
+    ]
+    executor = running_executor([*newer, live, *older], window=window)
 
     assert executor.running("vul") == counted
+
+
+def test_cloudrun_running_reads_nothing_past_the_window() -> None:
+    def pages() -> Iterator[FakeExecution]:
+        yield FakeExecution(worker_args("vul", "VUL-1"), age=timedelta(minutes=1))
+        yield FakeExecution(worker_args("vul", "VUL-old"), age=timedelta(hours=2))
+        raise AssertionError("paged past the window")
+
+    executor = running_executor([], window=3600)
+    executor.executions_client.list_executions = lambda parent: pages()
+
+    assert executor.running("vul") == ["VUL-1"]
+
+
+def test_cloudrun_snapshot_lists_a_failing_job_once() -> None:
+    class Denying(FakeExecutionsClient):
+        def list_executions(self, parent: str) -> Iterator[FakeExecution]:
+            self.parents.append(parent)
+            raise api_exceptions.PermissionDenied("nope")
+
+    executor = running_executor([])
+    executor._executions_client = Denying([])
+
+    with executor.snapshot():
+        for track in ("vul", "bug"):
+            with pytest.raises(ExecutorError):
+                executor.running(track)
+
+    assert executor.executions_client.parents == ["projects/p/locations/r/jobs/j"]
 
 
 def test_cloudrun_snapshot_lists_each_job_once_across_tracks() -> None:
