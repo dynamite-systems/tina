@@ -36,6 +36,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -237,9 +238,27 @@ class CloudRunOptions(BaseModel):
     # track its own machine size and timeout without Tina knowing either.
     job: str = Field(min_length=1)
     in_flight_window: int = Field(default=86400, gt=0, strict=True)
+    jobs: dict[str, Annotated[str, Field(min_length=1)]] = Field(default_factory=dict)
+    timeouts: dict[str, Annotated[int, Field(gt=0, strict=True)]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _timeouts_fit_the_window(self) -> CloudRunOptions:
+        over = sorted(
+            name for name, seconds in self.timeouts.items() if seconds > self.in_flight_window
+        )
+        if over:
+            raise ValueError(
+                f"timeouts for {', '.join(over)} exceed in_flight_window"
+                f" ({self.in_flight_window}s); live workers would go uncounted"
+            )
+        return self
 
     def job_name(self, track: str) -> str:
-        return self.job.replace(TRACK_PLACEHOLDER, track)
+        return self.jobs.get(track, self.job).replace(TRACK_PLACEHOLDER, track)
+
+    def timeout(self, track: str) -> timedelta | None:
+        seconds = self.timeouts.get(track)
+        return None if seconds is None else timedelta(seconds=seconds)
 
     def job_path(self, track: str = "") -> str:
         return f"projects/{self.project}/locations/{self.region}/jobs/{self.job_name(track)}"
@@ -664,6 +683,7 @@ def parse(
         "config",
     )
     _validate_names(config)
+    _validate_executor_tracks(config)
     _validate_model(config)
     _validate_handoffs(config)
     return config
@@ -826,6 +846,20 @@ def _validate_names(config: Config) -> None:
         if track.source == "github" and track.source not in config.sources and not track.repo:
             raise ConfigError(
                 f"{config.path}: [{track.name}]: source 'github' requires repo = \"owner/name\""
+            )
+
+
+def _validate_executor_tracks(config: Config) -> None:
+    """A job or timeout for a track that does not exist is a typo, not a no-op."""
+    options = config.executors.cloudrun
+    if options is None:
+        return
+    for key, entries in (("jobs", options.jobs), ("timeouts", options.timeouts)):
+        unknown = sorted(set(entries) - set(config.tracks))
+        if unknown:
+            raise ConfigError(
+                f"{config.path}: [executors.cloudrun]: {key} names unknown track(s)"
+                f" {', '.join(unknown)} (defined: {', '.join(sorted(config.tracks)) or 'none'})"
             )
 
 

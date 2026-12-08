@@ -52,6 +52,11 @@ job = "tina-worker"
 # How far back, in seconds, to look for live workers. Cover the longest a
 # worker can run: task timeout times (max_retries + 1).
 # in_flight_window = 86400
+# Or a few shared jobs by machine size: tracks listed in `jobs` run on the job
+# named there, every other track on `job`. A `timeouts` entry (seconds) is sent
+# as the execution's task timeout; tracks without one use the job's own.
+# jobs = { vul = "tina-worker-large" }
+# timeouts = { vul = 10800 }
 
 # Every other table is a track: source -> skill -> result.
 

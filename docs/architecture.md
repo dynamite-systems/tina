@@ -720,7 +720,10 @@ command = ["pi", "-p", "@{prompt_file}"]
 [executors.cloudrun]
 project = "acme-prod"
 region = "us-central1"
-job = "tina-{track}"        # {track} optional: one job per track, sized per track
+job = "tina-worker"         # the default job; may carry {track} for one job per track
+jobs = { vul = "tina-worker-large" }   # optional: tracks on another job (a size class)
+timeouts = { vul = 10800 }   # optional: seconds, sent as overrides.timeout on RunJob
+in_flight_window = 86400     # optional: how far back running() looks; >= every timeout
 
 [vul]
 source = "jira"

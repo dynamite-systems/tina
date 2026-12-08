@@ -92,6 +92,7 @@ class CloudRunExecutor:
             args += ["--item", item_id]
         args += ["--config", self.config_path]
         job = self.options.job_path(track)
+        timeout = self.options.timeout(track)
         request = run_v2.RunJobRequest(
             name=job,
             overrides=run_v2.RunJobRequest.Overrides(
@@ -100,7 +101,8 @@ class CloudRunExecutor:
                         args=args,
                         env=[run_v2.EnvVar(name=k, value=v) for k, v in self.env.items()],
                     )
-                ]
+                ],
+                **({} if timeout is None else {"timeout": timeout}),
             ),
         )
         self._run_job(request, job)

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
 from tina import config
+from tina.config import Config
 
 MINIMAL = """
 harness = "pi"
@@ -965,6 +967,53 @@ def test_cloudrun_job_may_carry_the_track_placeholder(tmp_path: Path) -> None:
 
     assert cfg.cloudrun_options().job_name("vul") == "factory-vul"
     assert cfg.cloudrun_options().job_path("vul") == "projects/p/locations/r/jobs/factory-vul"
+
+
+def cloudrun_config(tmp_path: Path, table: str) -> Config:
+    text = (
+        MINIMAL.replace('harness = "pi"', 'harness = "pi"\nexecutor = "cloudrun"')
+        + f'\n[executors.cloudrun]\nproject = "p"\nregion = "r"\n{table}\n'
+    )
+    return config.load(write(tmp_path, text))
+
+
+def test_cloudrun_maps_tracks_to_shared_jobs_and_timeouts(tmp_path: Path) -> None:
+    options = cloudrun_config(
+        tmp_path,
+        'job = "worker-standard"\njobs = { vul = "worker-large" }\ntimeouts = { vul = 10800 }',
+    ).cloudrun_options()
+
+    assert options.job_name("vul") == "worker-large"
+    assert options.job_name("other") == "worker-standard"
+    assert options.timeout("vul") == timedelta(seconds=10800)
+    assert options.timeout("other") is None
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ('job = "w"\njobs = { nope = "big" }', "jobs names unknown track"),
+        ('job = "w"\ntimeouts = { nope = 60 }', "timeouts names unknown track"),
+        ('job = "w"\ntimeouts = { vul = 0 }', "greater than 0"),
+        ('job = "w"\ntimeouts = { vul = "60s" }', "valid integer"),
+        ('job = "w"\njobs = { vul = "" }', "at least 1 character"),
+        (
+            'job = "w"\nin_flight_window = 3600\ntimeouts = { vul = 7200 }',
+            "exceed in_flight_window",
+        ),
+    ],
+    ids=[
+        "unknown-job-track",
+        "unknown-timeout-track",
+        "zero",
+        "string",
+        "empty-job",
+        "over-window",
+    ],
+)
+def test_cloudrun_maps_are_validated(tmp_path: Path, table: str, message: str) -> None:
+    with pytest.raises(config.ConfigError, match=message):
+        cloudrun_config(tmp_path, table)
 
 
 def test_harness_retry_rules_are_parsed_in_order(tmp_path: Path) -> None:
