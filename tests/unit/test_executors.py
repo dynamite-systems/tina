@@ -221,32 +221,58 @@ def test_cloudrun_run_url_is_none_outside_a_job() -> None:
     assert executor.run_url() is None
 
 
-# --- run_job retry: the Admin API sheds load with 503 UNAVAILABLE -------------
+# --- retries: the Admin API fails transiently with 500 and 503 ------------------
+
+
+TRANSIENT = [
+    pytest.param(api_exceptions.ServiceUnavailable, "503", id="503"),
+    pytest.param(api_exceptions.InternalServerError, "500", id="500"),
+]
 
 
 class SheddingJobsClient(FakeJobsClient):
-    def __init__(self, failures: int) -> None:
+    def __init__(self, failures: int, error: type[Exception]) -> None:
         super().__init__()
         self.failures = failures
+        self.error = error
 
     def run_job(self, request: Any) -> None:
         super().run_job(request)
         if len(self.requests) <= self.failures:
-            raise api_exceptions.ServiceUnavailable("UNAVAILABLE")
+            raise self.error("transient")
 
 
-def shedding_executor(failures: int) -> tuple[CloudRunExecutor, list[float]]:
+class SheddingExecutionsClient:
+    def __init__(self, failures: int, error: type[Exception]) -> None:
+        self.failures = failures
+        self.error = error
+        self.parents: list[str] = []
+
+    def list_executions(self, parent: str) -> Iterator[FakeExecution]:
+        self.parents.append(parent)
+        yield FakeExecution(worker_args("vul", "VUL-1"))
+        if len(self.parents) <= self.failures:
+            raise self.error("transient")
+
+
+def shedding_executor(
+    failures: int, error: type[Exception]
+) -> tuple[CloudRunExecutor, list[float]]:
     waits: list[float] = []
     executor = CloudRunExecutor(
         CloudRunOptions(project="p", region="r", job="j"),
-        client=SheddingJobsClient(failures),
+        client=SheddingJobsClient(failures, error),
+        executions_client=SheddingExecutionsClient(failures, error),
         sleep=waits.append,
     )
     return executor, waits
 
 
-def test_run_job_is_retried_while_the_api_sheds_load() -> None:
-    executor, waits = shedding_executor(failures=2)
+@pytest.mark.parametrize(("error", "code"), TRANSIENT)
+def test_run_job_is_retried_while_the_api_fails_transiently(
+    error: type[Exception], code: str
+) -> None:
+    executor, waits = shedding_executor(2, error)
 
     executor.enqueue("vul", "VUL-1")
 
@@ -254,8 +280,11 @@ def test_run_job_is_retried_while_the_api_sheds_load() -> None:
     assert len(executor.client.requests) == 3
 
 
-def test_a_persistently_unavailable_api_raises_after_the_ladder() -> None:
-    executor, waits = shedding_executor(failures=10)
+@pytest.mark.parametrize(("error", "code"), TRANSIENT)
+def test_a_persistently_failing_api_raises_after_the_ladder(
+    error: type[Exception], code: str
+) -> None:
+    executor, waits = shedding_executor(10, error)
 
     with pytest.raises(ExecutorError) as raised:
         executor.enqueue("vul", "VUL-1")
@@ -263,7 +292,24 @@ def test_a_persistently_unavailable_api_raises_after_the_ladder() -> None:
     assert waits == [2.0, 8.0, 20.0]
     assert len(executor.client.requests) == 4
     assert "projects/p/locations/r/jobs/j" in str(raised.value)
-    assert "503" in raised.value.cause
+    assert code in raised.value.cause
+
+
+@pytest.mark.parametrize(("error", "code"), TRANSIENT)
+@pytest.mark.parametrize(("failures", "listings"), [(2, 3), (10, 4)], ids=["recovers", "gives-up"])
+def test_list_executions_restarts_while_the_api_fails_transiently(
+    error: type[Exception], code: str, failures: int, listings: int
+) -> None:
+    executor, waits = shedding_executor(failures, error)
+
+    if failures < listings:
+        assert executor.running("vul") == ["VUL-1"]
+    else:
+        with pytest.raises(ExecutorError, match="list executions"):
+            executor.running("vul")
+
+    assert len(executor.executions_client.parents) == listings
+    assert waits == [2.0, 8.0, 20.0][: listings - 1]
 
 
 def test_other_run_job_errors_are_never_retried() -> None:

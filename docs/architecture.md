@@ -553,9 +553,13 @@ v1 ships both. `local` is not optional — it is how anyone tries Tina. A single
 executor would make the interface accidentally Cloud Run-shaped. k8s Jobs, ECS,
 and others come later.
 
-The Cloud Run Admin API sheds load with 503 UNAVAILABLE, so `cloudrun` retries
-`run_job` on a 2s, 8s, 20s ladder — the executor-side counterpart of the source
-adapters' transient retry (§8). Any other failure raises immediately.
+The Cloud Run Admin API sheds load with 503 UNAVAILABLE and fails transiently
+with 500 INTERNAL, so `cloudrun` retries `run_job` and `list_executions` on a
+2s, 8s, 20s ladder — the executor-side counterpart of the source adapters'
+transient retry (§8). A listing that fails mid-page restarts from the newest
+execution. Any other failure raises immediately. A `run_job` that returned 500
+after creating the execution can start a second worker for the item; a
+claiming track's worker-side claim makes the second one exit.
 
 ---
 

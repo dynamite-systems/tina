@@ -26,9 +26,10 @@ log = get_logger(__name__)
 #: Cloud Run injects the execution name into every job task's environment.
 EXECUTION_ENV = "CLOUD_RUN_EXECUTION"
 
-#: The Admin API sheds load with 503 UNAVAILABLE. One wait per retry, then the
-#: error stands. Every other failure is permanent and raises immediately.
-RUN_JOB_WAITS = (2.0, 8.0, 20.0)
+#: The Admin API sheds load with 503 UNAVAILABLE and fails transiently with 500
+#: INTERNAL. One wait per retry, then the error stands. Every other failure is
+#: permanent and raises immediately.
+API_WAITS = (2.0, 8.0, 20.0)
 
 INSTALL_HINT = (
     "install tina with the extra: `uv add 'tina-cli[cloudrun]'` or "
@@ -112,21 +113,23 @@ class CloudRunExecutor:
         )
 
     def _run_job(self, request: Any, job: str) -> None:
-        """Create the execution, retrying while the Admin API sheds load."""
+        """Create the execution, retrying while the Admin API fails transiently."""
         with _api_errors("run job", job, self.options.project):
-            for wait in RUN_JOB_WAITS:
-                try:
-                    self.client.run_job(request=request)
-                    return
-                except Exception as exc:
-                    if not _is_unavailable(exc):
-                        raise
-                    log.warning(
-                        "cloud run unavailable; retrying",
-                        extra={"job": job, "wait_seconds": wait},
-                    )
-                    self._sleep(wait)
-            self.client.run_job(request=request)
+            self._retrying(lambda: self.client.run_job(request=request), job)
+
+    def _retrying[T](self, call: Callable[[], T], job: str) -> T:
+        for wait in API_WAITS:
+            try:
+                return call()
+            except Exception as exc:
+                if not _is_transient(exc):
+                    raise
+                log.warning(
+                    "cloud run unavailable; retrying",
+                    extra={"job": job, "wait_seconds": wait, "code": getattr(exc, "code", None)},
+                )
+                self._sleep(wait)
+        return call()
 
     def running(self, track: str) -> list[str]:
         """Item ids read back from the args `enqueue` set on live executions.
@@ -173,19 +176,22 @@ class CloudRunExecutor:
             return listing.workers
 
     def _list(self, job: str) -> list[tuple[str | None, str]]:
+        with _api_errors("list executions", job, self.options.project):
+            return self._retrying(lambda: self._list_once(job), job)
+
+    def _list_once(self, job: str) -> list[tuple[str | None, str]]:
         cutoff = self._now() - timedelta(seconds=self.options.in_flight_window)
         workers: list[tuple[str | None, str]] = []
-        with _api_errors("list executions", job, self.options.project):
-            for execution in self.executions_client.list_executions(parent=job):
-                created = execution.create_time
-                if created is not None and created < cutoff:
-                    break
-                if execution.completion_time:
-                    continue
-                args = _execution_args(execution)
-                workers.append(
-                    (_flag_value(args, "--track"), _flag_value(args, "--item") or SWEEP_ITEM)
-                )
+        for execution in self.executions_client.list_executions(parent=job):
+            created = execution.create_time
+            if created is not None and created < cutoff:
+                break
+            if execution.completion_time:
+                continue
+            args = _execution_args(execution)
+            workers.append(
+                (_flag_value(args, "--track"), _flag_value(args, "--item") or SWEEP_ITEM)
+            )
         return workers
 
     def run_url(self) -> str | None:
@@ -226,10 +232,10 @@ def _flag_value(args: list[str], flag: str) -> str | None:
     return None
 
 
-def _is_unavailable(exc: Exception) -> bool:
-    """503 UNAVAILABLE, matched on the google exception's own status attribute
-    so the check needs nothing imported from the optional extra."""
-    return getattr(exc, "code", None) == 503
+def _is_transient(exc: Exception) -> bool:
+    """500 INTERNAL or 503 UNAVAILABLE, matched on the google exception's own
+    status attribute so the check needs nothing imported from the optional extra."""
+    return getattr(exc, "code", None) in (500, 503)
 
 
 @contextmanager
