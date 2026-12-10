@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.9](https://github.com/dynamite-systems/tina/compare/v0.1.8...v0.1.9) (2026-12-10)
+
+
+### Features
+
+* **dispatch:** fleet-wide in-flight cap and fair launch order across tracks ([#155](https://github.com/dynamite-systems/tina/issues/155)) ([6c60454](https://github.com/dynamite-systems/tina/commit/6c60454def8354999508129823b6474c0f5441a3))
+* **executors:** count in-flight workers once per job per dispatch call, bounded by age ([#153](https://github.com/dynamite-systems/tina/issues/153)) ([fd9578b](https://github.com/dynamite-systems/tina/commit/fd9578bb2037b8f79ddfd7a1e2ea03816d5f0d65))
+* **executors:** map tracks to shared worker jobs and pass per-track timeouts ([#154](https://github.com/dynamite-systems/tina/issues/154)) ([80e79d7](https://github.com/dynamite-systems/tina/commit/80e79d75523d205410b35db90ecf563f4005f75d))
+* **run:** post_run hook runs after every claimed run ([#152](https://github.com/dynamite-systems/tina/issues/152)) ([3ef0f3e](https://github.com/dynamite-systems/tina/commit/3ef0f3eb2367866477755e31868e05f29b40924b))
+
+
+### Bug Fixes
+
+* **executors:** retry Cloud Run 500 and 503 on run_job and list_executions ([#156](https://github.com/dynamite-systems/tina/issues/156)) ([84f0e8c](https://github.com/dynamite-systems/tina/commit/84f0e8cae7a5b2b77a8773eb459118381dca6b69))
+
 ## [0.1.8](https://github.com/dynamite-systems/tina/compare/v0.1.7...v0.1.8) (2026-12-06)
 
 
