@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,7 +16,7 @@ from google.auth import exceptions as auth_exceptions
 from tina import executors
 from tina.config import CloudRunOptions, Config, ConfigError, load
 from tina.executors.base import ExecutorError
-from tina.executors.cloudrun import RUNNING_HORIZON, CloudRunExecutor
+from tina.executors.cloudrun import CloudRunExecutor
 from tina.executors.local import LocalExecutor
 from tina.models import SWEEP_ITEM
 
@@ -417,11 +419,15 @@ def test_local_running_is_empty_honestly() -> None:
     assert LocalExecutor(config_path=Path("tina.toml")).running("vul") == []
 
 
+NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+
 class FakeExecution:
     """An execution as `running` reads it: args on the template, a completion time."""
 
-    def __init__(self, args: list[str], done: bool = False) -> None:
+    def __init__(self, args: list[str], done: bool = False, age: timedelta | None = None) -> None:
         self.completion_time = "2026-08-27T12:00:00Z" if done else None
+        self.create_time = None if age is None else NOW - age
         self.template = SimpleNamespace(containers=[SimpleNamespace(args=args)])
 
 
@@ -442,10 +448,13 @@ def worker_args(track: str, item: str | None) -> list[str]:
     return [*args, "--config", "/etc/tina.toml"]
 
 
-def running_executor(executions: list[FakeExecution]) -> CloudRunExecutor:
+def running_executor(
+    executions: list[FakeExecution], job: str = "j", window: int = 86400
+) -> CloudRunExecutor:
     return CloudRunExecutor(
-        CloudRunOptions(project="p", region="r", job="j"),
+        CloudRunOptions(project="p", region="r", job=job, in_flight_window=window),
         executions_client=FakeExecutionsClient(executions),
+        now=lambda: NOW,
     )
 
 
@@ -469,16 +478,102 @@ def test_cloudrun_running_names_an_item_less_worker_with_the_sweep_marker() -> N
     assert executor.running("reap") == [SWEEP_ITEM]
 
 
-def test_cloudrun_running_stops_paging_at_the_horizon() -> None:
-    """A live worker deeper than the horizon is not seen — finite timeouts make
-    the deep tail all terminal in practice, so paging further only spends quota."""
-    finished = [
-        FakeExecution(worker_args("vul", "VUL-old"), done=True) for _ in range(RUNNING_HORIZON)
+@pytest.mark.parametrize(
+    ("window", "counted"),
+    [(3600 * 4, []), (86400, ["VUL-deep"])],
+    ids=["older-than-window", "inside-window"],
+)
+def test_cloudrun_running_stops_paging_at_the_window(window: int, counted: list[str]) -> None:
+    newer = [
+        FakeExecution(worker_args("bug", f"{n}"), done=True, age=timedelta(minutes=n))
+        for n in range(250)
     ]
-    live = FakeExecution(worker_args("vul", "VUL-deep"))
-    executor = running_executor([*finished, live])
+    live = FakeExecution(worker_args("vul", "VUL-deep"), age=timedelta(minutes=250))
+    older = [
+        FakeExecution(worker_args("bug", f"{n}"), done=True, age=timedelta(minutes=n))
+        for n in range(251, 300)
+    ]
+    executor = running_executor([*newer, live, *older], window=window)
 
-    assert executor.running("vul") == []
+    assert executor.running("vul") == counted
+
+
+def test_cloudrun_running_reads_nothing_past_the_window() -> None:
+    def pages() -> Iterator[FakeExecution]:
+        yield FakeExecution(worker_args("vul", "VUL-1"), age=timedelta(minutes=1))
+        yield FakeExecution(worker_args("vul", "VUL-old"), age=timedelta(hours=2))
+        raise AssertionError("paged past the window")
+
+    executor = running_executor([], window=3600)
+    executor.executions_client.list_executions = lambda parent: pages()
+
+    assert executor.running("vul") == ["VUL-1"]
+
+
+def test_cloudrun_snapshot_lists_a_failing_job_once() -> None:
+    class Denying(FakeExecutionsClient):
+        def list_executions(self, parent: str) -> Iterator[FakeExecution]:
+            self.parents.append(parent)
+            raise api_exceptions.PermissionDenied("nope")
+
+    executor = running_executor([])
+    executor._executions_client = Denying([])
+
+    with executor.snapshot():
+        for track in ("vul", "bug"):
+            with pytest.raises(ExecutorError):
+                executor.running(track)
+
+    assert executor.executions_client.parents == ["projects/p/locations/r/jobs/j"]
+
+
+def test_cloudrun_snapshot_lists_each_job_once_across_tracks() -> None:
+    executor = running_executor(
+        [
+            FakeExecution(worker_args("vul", "VUL-1")),
+            FakeExecution(worker_args("bug", "77")),
+            FakeExecution(worker_args("reap", None)),
+        ]
+    )
+
+    with executor.snapshot():
+        results: dict[str, list[str]] = {}
+        threads = [
+            threading.Thread(target=lambda t=t: results.__setitem__(t, executor.running(t)))
+            for t in ("vul", "bug", "reap", "idle")
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    assert results == {"vul": ["VUL-1"], "bug": ["77"], "reap": [SWEEP_ITEM], "idle": []}
+    assert executor.executions_client.parents == ["projects/p/locations/r/jobs/j"]
+
+
+def test_cloudrun_running_lists_again_outside_a_snapshot() -> None:
+    executor = running_executor([FakeExecution(worker_args("vul", "VUL-1"))])
+
+    with executor.snapshot():
+        executor.running("vul")
+        executor.running("bug")
+    executor.running("vul")
+
+    assert len(executor.executions_client.parents) == 2
+
+
+def test_cloudrun_snapshot_lists_each_distinct_job() -> None:
+    executor = running_executor([FakeExecution(worker_args("vul", "VUL-1"))], job="w-{track}")
+
+    with executor.snapshot():
+        executor.running("vul")
+        executor.running("bug")
+        executor.running("vul")
+
+    assert executor.executions_client.parents == [
+        "projects/p/locations/r/jobs/w-vul",
+        "projects/p/locations/r/jobs/w-bug",
+    ]
 
 
 # --- one job per track ------------------------------------------------------------

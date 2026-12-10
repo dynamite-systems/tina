@@ -534,9 +534,14 @@ failure of Tina or the worker, so `enqueue` raises `ExecutorError` and dispatch
 exits 1 without logging the item as enqueued. An agent reporting `failed` still
 exits 0 and is not an error. `cloudrun` lists the job's
 executions newest first, keeps the ones with no completion time, and reads
-the item id back from the args overrides `enqueue` set; it stops after 200
-executions, because workers have finite timeouts and the deeper tail is all
-terminal in practice.
+the item id back from the args overrides `enqueue` set. It stops paging at
+executions created more than `in_flight_window` seconds ago (default 86400,
+Cloud Run's longest task timeout), so a quiet track's live worker is still
+counted behind any number of newer executions from busy tracks on a shared
+job. Set the window to the longest a worker can run: task timeout times
+`max_retries + 1`. A multi-track dispatch shares one executor and counts inside
+its `snapshot()`, so tracks on one job cost one listing per call; nothing is
+kept between calls.
 
 v1 ships both. `local` is not optional — it is how anyone tries Tina. A single
 executor would make the interface accidentally Cloud Run-shaped. k8s Jobs, ECS,

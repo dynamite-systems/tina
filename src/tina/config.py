@@ -236,6 +236,7 @@ class CloudRunOptions(BaseModel):
     # May carry `{track}` for one job per track — how a deployment gives each
     # track its own machine size and timeout without Tina knowing either.
     job: str = Field(min_length=1)
+    in_flight_window: int = Field(default=86400, gt=0, strict=True)
 
     def job_name(self, track: str) -> str:
         return self.job.replace(TRACK_PLACEHOLDER, track)

@@ -15,6 +15,7 @@ import threading
 from collections.abc import Iterator
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -24,9 +25,10 @@ from typer.testing import CliRunner
 
 import tina
 from tina import cli, config, control, executors, harness, log, sources, verify
-from tina.config import Config, TrackConfig
+from tina.config import CloudRunOptions, Config, TrackConfig
 from tina.credentials import CredentialError
 from tina.errors import TinaError
+from tina.executors.cloudrun import CloudRunExecutor
 from tina.models import OutcomeReport, OutcomeStatus, WorkItem
 from tina.sources.base import ClaimPrognosis, Matches, Source
 from tina.sources.github import GitHubSource
@@ -3548,6 +3550,62 @@ def test_a_track_past_its_deadline_is_counted_failed(
     assert failed == ["vul"]
     assert executor.enqueued == [("bug", "BUG-1")], "the abandoned track enqueues nothing"
     assert "did not finish within 1s" in records.getvalue()
+
+
+class SharedJob:
+    """A Cloud Run job's executions and RunJob calls, as the executor sees them."""
+
+    def __init__(self, live: list[tuple[str, str]]) -> None:
+        self.parents: list[str] = []
+        self.runs: list[Any] = []
+        self.live = [
+            SimpleNamespace(
+                create_time=None,
+                completion_time=None,
+                template=SimpleNamespace(
+                    containers=[SimpleNamespace(args=["run", "--track", t, "--item", i])]
+                ),
+            )
+            for t, i in live
+        ]
+
+    def list_executions(self, parent: str) -> Iterator[Any]:
+        self.parents.append(parent)
+        return iter(self.live)
+
+    def run_job(self, request: Any) -> None:
+        self.runs.append(request)
+
+
+def test_tracks_on_one_job_cost_one_listing_per_call(two_tracks: Path) -> None:
+    two_tracks.write_text(
+        two_tracks.read_text()
+        + '\n[ops]\nsource = "jira"\nquery = "project = OPS"\ntrack = "remediate"\n'
+    )
+    job = SharedJob([("vul", "VUL-1"), ("bug", "BUG-9")])
+    executor = CloudRunExecutor(
+        CloudRunOptions(project="p", region="r", job="worker"),
+        client=job,
+        executions_client=job,
+    )
+
+    failed = cli.dispatch_tracks(
+        config.load(two_tracks),
+        ["vul", "bug", "ops"],
+        sources={
+            "vul": FakeSource(items("VUL-1", "VUL-2")),
+            "bug": FakeSource(items("BUG-1")),
+            "ops": FakeSource(items("OPS-1")),
+        },
+        executor=executor,
+    )
+
+    assert failed == []
+    assert job.parents == ["projects/p/locations/r/jobs/worker"]
+    launched = sorted(
+        tuple(request.overrides.container_overrides[0].args[2:5:2]) for request in job.runs
+    )
+    assert launched == [("ops", "OPS-1")]
 
 
 def test_dispatch_paces_the_query_by_source(project: Path) -> None:
