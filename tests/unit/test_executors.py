@@ -604,6 +604,41 @@ def test_cloudrun_running_lists_the_tracks_own_job() -> None:
     assert executions.parents == ["projects/p/locations/r/jobs/factory-vul"]
 
 
+@pytest.mark.parametrize(
+    ("track", "job", "timeout"),
+    [
+        ("vul", "worker-large", timedelta(hours=3)),
+        ("bug", "worker-standard", None),
+    ],
+    ids=["mapped", "default"],
+)
+def test_cloudrun_enqueues_on_the_mapped_job_with_its_timeout(
+    track: str, job: str, timeout: timedelta | None
+) -> None:
+    client = FakeJobsClient()
+    executions = FakeExecutionsClient([FakeExecution(worker_args(track, "1"))])
+    executor = CloudRunExecutor(
+        CloudRunOptions(
+            project="p",
+            region="r",
+            job="worker-standard",
+            jobs={"vul": "worker-large"},
+            timeouts={"vul": 10800},
+        ),
+        client=client,
+        executions_client=executions,
+    )
+
+    executor.enqueue(track, "1")
+
+    (request,) = client.requests
+    assert request.name == f"projects/p/locations/r/jobs/{job}"
+    assert ("timeout" in request.overrides) == (timeout is not None)
+    assert request.overrides.timeout == (timeout or timedelta(0))
+    assert executor.running(track) == ["1"]
+    assert executions.parents == [f"projects/p/locations/r/jobs/{job}"]
+
+
 # --- effective path overrides reach the worker ------------------------------
 
 
