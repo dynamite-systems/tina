@@ -1,7 +1,8 @@
 """Runtime policy: the gates a dispatch honors, resolved fresh every cycle.
 
 `tina.toml` declares what exists and changes at deploy speed. The control file
-is the policy tier (ADR-011): `paused` and `max_concurrency`, changed in
+is the policy tier (ADR-011): `paused`, `max_concurrency`, and the fleet-wide
+`max_in_flight` and `max_launches`, changed in
 minutes by whoever holds the pager, without a deploy. It is a path Tina reads,
 never an object Tina fetches (ADR-012), and it is read on every dispatch with
 no cache — it is a kill switch, so staleness is the failure mode.
@@ -53,6 +54,8 @@ class Policy(BaseModel):
     paused: bool = False
     # None means no throttle: the caller's --limit stands alone.
     max_concurrency: int | None = Field(default=None, ge=0)
+    max_in_flight: int | None = Field(default=None, ge=0)
+    max_launches: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _unknown_scalars_are_typos(self) -> Policy:
@@ -72,6 +75,8 @@ class LoadedPolicy:
     # Tables the file carried that Tina does not define, verbatim — a
     # deployment's own gates, read by its own code.
     extra: Mapping[str, Any] = field(default_factory=dict)
+    max_in_flight: int | None = None
+    max_launches: int | None = None
     # Why the loader failed closed, or None for a policy that loaded. Paused
     # with zero concurrency is also a valid policy, so the values alone cannot
     # say which this is.
@@ -106,6 +111,8 @@ def load(configured_path: Path | None = None) -> LoadedPolicy:
             "origin": loaded.origin,
             "paused": loaded.paused,
             "max_concurrency": loaded.max_concurrency,
+            "max_in_flight": loaded.max_in_flight,
+            "max_launches": loaded.max_launches,
         },
     )
     return loaded
@@ -146,6 +153,8 @@ def _parse(text: str, origin: str) -> LoadedPolicy:
         max_concurrency=_clamp(policy.max_concurrency),
         origin=origin,
         extra=dict(policy.model_extra or {}),
+        max_in_flight=policy.max_in_flight,
+        max_launches=policy.max_launches,
     )
 
 
@@ -154,7 +163,14 @@ def _fail_closed(origin: str, problem: str) -> LoadedPolicy:
         "control policy invalid; pausing dispatch",
         extra={"origin": origin, "problem": problem},
     )
-    return LoadedPolicy(paused=True, max_concurrency=0, origin=origin, problem=problem)
+    return LoadedPolicy(
+        paused=True,
+        max_concurrency=0,
+        origin=origin,
+        problem=problem,
+        max_in_flight=0,
+        max_launches=0,
+    )
 
 
 def _clamp(value: int | None) -> int | None:

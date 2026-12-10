@@ -121,6 +121,26 @@ def test_a_bool_is_not_an_int(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert control.load().paused is True
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["max_in_flight = -1", "max_in_flight = true", "max_launches = -1", 'max_launches = "3"'],
+)
+def test_an_invalid_fleet_bound_pauses(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    monkeypatch.setenv("TINA_CONTROL_INLINE", text)
+
+    policy = control.load()
+
+    assert (policy.paused, policy.max_in_flight, policy.max_launches) == (True, 0, 0)
+
+
+def test_fleet_bounds_are_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TINA_CONTROL_INLINE", "max_in_flight = 500\nmax_launches = 150")
+
+    policy = control.load()
+
+    assert (policy.paused, policy.max_in_flight, policy.max_launches) == (False, 500, 150)
+
+
 def test_malformed_inline_toml_pauses(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TINA_CONTROL_INLINE", "not toml at all")
 
