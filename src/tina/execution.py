@@ -4,9 +4,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
-from tina.config import HarnessConfig
+from tina.config import HarnessConfig, TrackConfig
 from tina.harness import HarnessResult
-from tina.models import OutcomeReport
+from tina.models import OutcomeReport, RunRecord, WorkItem
 
 
 class Runner(Protocol):
@@ -26,3 +26,4 @@ class Runner(Protocol):
 
 type Verifier = Callable[[OutcomeReport], OutcomeReport]
 type Capture = Callable[[Path | None, Path | None, str], None]
+type PostRun = Callable[[TrackConfig, WorkItem, RunRecord], None]
