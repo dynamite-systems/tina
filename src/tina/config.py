@@ -37,16 +37,31 @@ import os
 import re
 import tomllib
 from datetime import timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from tina import query as query_builders
 from tina.errors import TinaError
 
+
+class ExecutorKind(StrEnum):
+    LOCAL = "local"
+    CLOUDRUN = "cloudrun"
+    SANDBOX = "sandbox"
+
+
+class SandboxLifecycleMode(StrEnum):
+    EPHEMERAL = "ephemeral"
+    PERSISTENT = "persistent"
+    FORK_PER_TASK = "fork-per-task"
+
+
 SOURCES = ("jira", "github")
-EXECUTORS = ("local", "cloudrun")
+EXECUTORS = tuple(kind.value for kind in ExecutorKind)
 
 #: The only substitutions a harness command line may reference.
 PLACEHOLDERS = frozenset({"prompt_file", "outcome_dir", "model", "session_dir"})
@@ -279,12 +294,226 @@ class SourceCommand(BaseModel):
     timeout: float = Field(default=120.0, gt=0)
 
 
+RESERVED_PROXY_ENV_NAMES = frozenset(
+    {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "FTP_PROXY",
+        "SOCKS_PROXY",
+        "NO_PROXY",
+        "GRPC_PROXY_EXP",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "CURL_CA_BUNDLE",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "GIT_SSL_NO_VERIFY",
+        "PYTHONHTTPSVERIFY",
+        "CURL_INSECURE",
+    }
+)
+_CONTROL_OR_SPACE = re.compile(r"[\s\x00-\x1f\x7f]")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_TEMPLATE_BRACE = re.compile(r"\{([^}]*)\}")
+
+
+def _default_env_allowlist() -> list[str]:
+    return ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ"]
+
+
+def _default_env_denylist() -> list[str]:
+    return [
+        "*_TOKEN",
+        "*_SECRET",
+        "*_KEY",
+        "*_APIKEY*",
+        "*_API_KEY*",
+        "*_PASSWORD",
+        "*_PASSWD",
+        "*_CREDENTIAL*",
+        "*_AUTH*",
+        "*_PAT",
+        "*_PRIVATE*",
+        "JIRA_*",
+        "GITHUB_*",
+        "GH_*",
+        "AWS_*",
+        "AZURE_*",
+        "GCP_*",
+        "GOOGLE_*",
+        "CLOUDSDK_*",
+        "ANTHROPIC_*",
+        "OPENAI_*",
+        "GEMINI_*",
+        "VERTEX_*",
+        "KUBECONFIG",
+        "SSH_AUTH_SOCK",
+        "TINA_CONTROL*",
+    ]
+
+
+class EgressProxyOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint: str = Field(min_length=1)
+    ca_bundle: str | None = Field(default=None, min_length=1)
+    no_proxy: list[str] = Field(default_factory=list)
+    token_command: list[Annotated[str, Field(min_length=1)]] | None = Field(
+        default=None, min_length=1
+    )
+    token_env: str = "EGRESS_PROXY_TOKEN"
+    env_allowlist: list[str] = Field(default_factory=_default_env_allowlist)
+    env_denylist: list[str] = Field(default_factory=_default_env_denylist)
+
+    @field_validator("endpoint")
+    @classmethod
+    def _check_endpoint(cls, value: str) -> str:
+        if _CONTROL_OR_SPACE.search(value):
+            raise ValueError("endpoint must not contain whitespace or control characters")
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("endpoint must be an http:// or https:// URL with a hostname")
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"endpoint has invalid port: {exc}") from None
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("endpoint must not embed credentials; use token_command instead")
+        return value
+
+    @field_validator("ca_bundle")
+    @classmethod
+    def _check_ca_bundle(cls, value: str | None) -> str | None:
+        if value is not None and _CONTROL_CHARS.search(value):
+            raise ValueError("ca_bundle must not contain control characters")
+        return value
+
+    @field_validator("no_proxy")
+    @classmethod
+    def _check_no_proxy(cls, value: list[str]) -> list[str]:
+        for entry in value:
+            if not entry or "," in entry or _CONTROL_OR_SPACE.search(entry):
+                raise ValueError(
+                    f"no_proxy entry {entry!r} must be non-empty without commas or whitespace"
+                )
+        return value
+
+    @field_validator("token_env")
+    @classmethod
+    def _check_token_env(cls, value: str) -> str:
+        if not _ENV_NAME.fullmatch(value):
+            raise ValueError(
+                f"token_env {value!r} must be uppercase letters, digits, and underscores"
+            )
+        if value.startswith(RESERVED_ENV_PREFIX):
+            raise ValueError(
+                f"token_env {value!r} collides with tina's own {RESERVED_ENV_PREFIX}* variables"
+            )
+        if value in RESERVED_PROXY_ENV_NAMES:
+            raise ValueError(f"token_env {value!r} collides with a proxy or TLS environment name")
+        return value
+
+    @field_validator("env_allowlist")
+    @classmethod
+    def _check_env_allowlist(cls, value: list[str]) -> list[str]:
+        for name in value:
+            if not _ENV_NAME.fullmatch(name):
+                raise ValueError(
+                    f"env_allowlist entry {name!r} must be an exact uppercase env name"
+                )
+        return value
+
+    @field_validator("env_denylist")
+    @classmethod
+    def _check_env_denylist(cls, value: list[str]) -> list[str]:
+        for pattern in value:
+            if not pattern or _CONTROL_OR_SPACE.search(pattern):
+                raise ValueError(
+                    f"env_denylist entry {pattern!r} must be non-empty without whitespace"
+                )
+        return value
+
+
+class SandboxOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    driver: str = Field(default="local", min_length=1)
+    lifecycle: SandboxLifecycleMode = SandboxLifecycleMode.FORK_PER_TASK
+    checkpoint: str | None = Field(default=None, min_length=1)
+    checkpoints: dict[str, Annotated[str, Field(min_length=1)]] = Field(default_factory=dict)
+    idle_pause_seconds: int | None = Field(default=None, gt=0, strict=True)
+    ttl_seconds: int | None = Field(default=None, gt=0, strict=True)
+    timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
+    timeouts: dict[str, Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)]] = Field(
+        default_factory=dict
+    )
+    run_url_template: str | None = Field(default=None, min_length=1)
+    worker_command: list[Annotated[str, Field(min_length=1)]] | None = Field(
+        default=None, min_length=1
+    )
+    worker_config_path: str | None = Field(default=None, min_length=1)
+    egress_proxy: EgressProxyOptions | None = None
+    driver_options: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("run_url_template")
+    @classmethod
+    def _check_run_url_template(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if _CONTROL_OR_SPACE.search(value):
+            raise ValueError("run_url_template must not contain whitespace or control characters")
+        placeholders = {match.group(1) for match in _TEMPLATE_BRACE.finditer(value)}
+        unknown = sorted(placeholders - {"sandbox_id"})
+        if unknown:
+            raise ValueError(
+                f"run_url_template only substitutes {{sandbox_id}}; found {', '.join(unknown)}"
+            )
+        rendered = value.replace("{sandbox_id}", "sandbox")
+        if "{" in rendered or "}" in rendered:
+            raise ValueError("run_url_template contains unmatched braces")
+        parsed = urlsplit(rendered)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("run_url_template must be an http:// or https:// URL with a hostname")
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"run_url_template has invalid port: {exc}") from None
+        return value
+
+    @model_validator(mode="after")
+    def _check_lifecycle_and_timers(self) -> SandboxOptions:
+        if (
+            self.ttl_seconds is not None
+            and self.idle_pause_seconds is not None
+            and self.ttl_seconds < self.idle_pause_seconds
+        ):
+            raise ValueError("ttl_seconds must be greater than or equal to idle_pause_seconds")
+        if (
+            self.lifecycle is SandboxLifecycleMode.FORK_PER_TASK
+            and self.checkpoint is None
+            and not self.checkpoints
+        ):
+            raise ValueError('lifecycle = "fork-per-task" requires checkpoint or checkpoints')
+        return self
+
+    def checkpoint_for(self, track: str) -> str | None:
+        return self.checkpoints.get(track, self.checkpoint)
+
+    def timeout_for(self, track: str) -> float | None:
+        return self.timeouts.get(track, self.timeout_seconds)
+
+
 class ExecutorOptions(BaseModel):
     """The `[executors.*]` tables. `local` takes none, so it has no entry."""
 
     model_config = ConfigDict(extra="forbid")
 
     cloudrun: CloudRunOptions | None = None
+    sandbox: SandboxOptions | None = None
 
 
 class TrackConfig(BaseModel):
@@ -542,6 +771,14 @@ class Config(BaseModel):
                 fix="Add an [executors.cloudrun] table with project, region, and job keys.",
             )
         return self.executors.cloudrun
+
+    def sandbox_options(self) -> SandboxOptions:
+        if self.executors.sandbox is None:
+            raise ConfigError(
+                f"{self.path}: executor 'sandbox' requires an [executors.sandbox] table",
+                fix="Add an [executors.sandbox] table with driver and lifecycle options.",
+            )
+        return self.executors.sandbox
 
     def track_dir(self, track: TrackConfig) -> Path:
         """Absolute path of the track's skill, resolved against the config file."""
@@ -851,16 +1088,36 @@ def _validate_names(config: Config) -> None:
 
 def _validate_executor_tracks(config: Config) -> None:
     """A job or timeout for a track that does not exist is a typo, not a no-op."""
-    options = config.executors.cloudrun
-    if options is None:
-        return
-    for key, entries in (("jobs", options.jobs), ("timeouts", options.timeouts)):
-        unknown = sorted(set(entries) - set(config.tracks))
-        if unknown:
-            raise ConfigError(
-                f"{config.path}: [executors.cloudrun]: {key} names unknown track(s)"
-                f" {', '.join(unknown)} (defined: {', '.join(sorted(config.tracks)) or 'none'})"
-            )
+    cloudrun = config.executors.cloudrun
+    if cloudrun is not None:
+        for key, entries in (("jobs", cloudrun.jobs), ("timeouts", cloudrun.timeouts)):
+            unknown = sorted(set(entries) - set(config.tracks))
+            if unknown:
+                raise ConfigError(
+                    f"{config.path}: [executors.cloudrun]: {key} names unknown track(s)"
+                    f" {', '.join(unknown)} (defined: {', '.join(sorted(config.tracks)) or 'none'})"
+                )
+    sandbox = config.executors.sandbox
+    if sandbox is not None:
+        for key, entries in (("checkpoints", sandbox.checkpoints), ("timeouts", sandbox.timeouts)):
+            unknown = sorted(set(entries) - set(config.tracks))
+            if unknown:
+                raise ConfigError(
+                    f"{config.path}: [executors.sandbox]: {key} names unknown track(s)"
+                    f" {', '.join(unknown)} (defined: {', '.join(sorted(config.tracks)) or 'none'})"
+                )
+        if (
+            sandbox.lifecycle is SandboxLifecycleMode.FORK_PER_TASK
+            and sandbox.checkpoint is None
+            and config.tracks
+        ):
+            missing = sorted(set(config.tracks) - set(sandbox.checkpoints))
+            if missing:
+                raise ConfigError(
+                    f"{config.path}: [executors.sandbox]: lifecycle 'fork-per-task' has no"
+                    f" checkpoint for track(s) {', '.join(missing)}",
+                    fix="Set a default checkpoint or add every track to checkpoints.",
+                )
 
 
 def _validate_handoffs(config: Config) -> None:

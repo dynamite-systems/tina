@@ -539,6 +539,7 @@ knows which of them are still running.
 |---|---|
 | `local` | subprocess. Dev and CLI use. |
 | `cloudrun` | create a Cloud Run job execution against the same image. |
+| `sandbox` | stateful, forkable, pauseable/resumable sandbox via `SandboxDriver` (`StatefulExecutor`). |
 
 `running(track)` reports the track's workers still in flight, one item id per
 worker, with the stable `sweep` marker standing in for an item-less one — the
@@ -569,6 +570,28 @@ transient retry (§8). A listing that fails mid-page restarts from the newest
 execution. Any other failure raises immediately. A `run_job` that returned 500
 after creating the execution can start a second worker for the item; a
 claiming track's worker-side claim makes the second one exit.
+
+### Stateful sandbox executors
+
+`sandbox` extends the executor layer with an optional `StatefulExecutor`
+protocol and a backend `SandboxDriver` contract (`fork`, `exec`, `pause`,
+`resume`, `checkpoint`, `destroy`, `status`, `list_sandboxes`, plus an optional
+`AsyncSandboxDriver.launch` for non-blocking remote dispatch). Ephemeral
+executors (`local`, `cloudrun`) keep the minimal `Executor` protocol unchanged.
+
+Configured under `[executors.sandbox]`, a sandbox executor selects a lifecycle
+mode (`ephemeral`, `persistent`, or `fork-per-task`), optional idle pause and
+TTL timers, golden checkpoint references (default or per-track), and optional
+`[executors.sandbox.egress_proxy]` settings (proxy endpoint, CA bundle path,
+scoped per-turn token hook, and explicit env allowlist/denylist so raw host
+credentials are never forwarded into untrusted sandboxes). On follow-up turns
+for the same `(track, item_id)`, paused sandboxes resume and fall back to a
+fresh fork from the golden checkpoint when missing, expired, or failed;
+concurrent turns on an active sandbox raise `SandboxLeaseError`. Built-in
+`local` (filesystem and subprocess) and `memory` drivers provide deterministic
+reference implementations; external microVM drivers plug in via
+`sandbox_driver`, `sandbox_drivers`, or the `tina.sandbox_drivers` entry-point
+group.
 
 ---
 

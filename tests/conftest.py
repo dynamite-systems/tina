@@ -54,6 +54,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "TINA_OUTCOME_PATH",
         "TINA_CONTROL",
         "TINA_CONTROL_INLINE",
+        "TINA_SANDBOX_ID",
         "CLOUD_RUN_EXECUTION",
     ):
         monkeypatch.delenv(name, raising=False)

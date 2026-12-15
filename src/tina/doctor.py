@@ -118,6 +118,9 @@ def _models(config: Config) -> Iterator[Check]:
 def _executor(config: Config) -> Check:
     try:
         executor = executors.build(config)
+        resolve_driver = getattr(executor, "resolve_driver", None)
+        if callable(resolve_driver):
+            resolve_driver()
     except TinaError as exc:
         return Check(f"executor {config.executor!r}", False, f"{exc} {exc.fix}".strip())
     return Check(f"executor {config.executor!r}", True, type(executor).__name__)
